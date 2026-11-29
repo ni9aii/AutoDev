@@ -195,7 +195,8 @@ append-only: one run of any phase (`review`, `plan`, `execute`, `full`,
   "regressions": 1,
   "cost_usd": 0.42,
   "net_fixes": 2,
-  "net_fixes_per_minute": 12000.0
+  "net_fixes_per_minute": 12000.0,
+  "verification": "pending"
 }
 ```
 
@@ -211,6 +212,13 @@ append-only: one run of any phase (`review`, `plan`, `execute`, `full`,
 | `cost_usd` | number or `null` | `--cost-usd <FLOAT>` | `null` when omitted. |
 | `net_fixes` | integer or `null` | derived | `confirmed_fixes − regressions`; `null` when either input is missing. |
 | `net_fixes_per_minute` | number or `null` | derived | `net_fixes` per minute of *measured* phase time; `null` when `net_fixes` is unknown or the measured time is 0 ms. |
+| `verification` | string or absent | derived | `"pending"` only on the row written by a `full` run that stopped after execute instructions. Omitted for single-phase runs and for the resumed `verify`, so a paused cycle is not mistaken for a finished one. |
+
+A cycle that pauses in `full` and is later finished with `verify` produces two
+rows sharing the same `timestamp`: the first carries `phase: "full"` and
+`verification: "pending"`, the second `phase: "verify"` with no `verification`
+field. Consumers must group by `timestamp` and use both fields to reconstruct
+one logical cycle.
 
 **Observational only.** There are no thresholds: nothing in AutoDev reads this
 file back, gates on it, warns about it, or makes automatic decisions from it.

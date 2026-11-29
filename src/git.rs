@@ -57,16 +57,23 @@ pub fn get_repo_info(project_path: &Path, runner: &dyn ProcessRunner) -> Result<
     }
 }
 
-/// Replace `user:password@` userinfo in a URL-ish string with `***@` so
-/// tokens never land in logs or error output. Keeps the scheme prefix
-/// (`https://`, `ssh://`) and everything after the userinfo.
+/// Replace userinfo in a URL-ish string with `***@` so tokens never land in
+/// logs or error output. Handles both `user:password@` and token-only
+/// userinfo (`ghs_token@`), while leaving scp-style `git@host:path` alone.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn redact_url(url: &str) -> String {
     static USERINFO_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(^[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+:[^/@\s]+@")
             .expect("Invalid USERINFO_RE pattern")
     });
-    USERINFO_RE.replace_all(url, "${1}***@").to_string()
+    static TOKEN_USERINFO_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(^[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s:]+@")
+            .expect("Invalid TOKEN_USERINFO_RE pattern")
+    });
+    let with_password_redacted = USERINFO_RE.replace_all(url, "${1}***@");
+    TOKEN_USERINFO_RE
+        .replace_all(&with_password_redacted, "${1}***@")
+        .to_string()
 }
 
 fn validate_github_slug(slug: &str) -> Result<()> {
@@ -127,6 +134,11 @@ mod tests {
         assert_eq!(
             redact_url("git@github.com:owner/repo.git"),
             "git@github.com:owner/repo.git"
+        );
+        // token-only userinfo (PAT used as username) must also be redacted
+        assert_eq!(
+            redact_url("https://ghs_secret123@github.com/owner/repo.git"),
+            "https://***@github.com/owner/repo.git"
         );
         // ssh:// scheme with userinfo
         assert_eq!(
