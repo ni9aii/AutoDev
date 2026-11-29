@@ -53,6 +53,7 @@
 ├── iteration-2-patterns.md
 ├── json-output.md
 ├── plan-autodev-integration.md
+├── reviewer-triage.md
 ├── rust-conventions.md
 ├── skill-walkthrough.md
 ├── troubleshooting.md
