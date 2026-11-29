@@ -63,7 +63,13 @@ fn main() -> Result<()> {
     auto_dev_pipeline::log::auto_detect_no_color();
     let args = Args::parse();
 
-    // Resolve dev-notes paths if --dev-notes flag is set
+    // Resolve dev-notes paths if --dev-notes flag is set.
+    //
+    // Explicit paths win: callers such as `AggregateRequest::to_args` pass
+    // BOTH --input-dir and --output alongside --dev-notes. Re-deriving the
+    // input/output from the latest timestamp here used to make the pipeline
+    // report a plan path that was never written. Only auto-resolve when the
+    // caller did not supply both explicit paths.
     let (input_dir, output_path) = if args.dev_notes {
         let project = args
             .project
@@ -71,55 +77,62 @@ fn main() -> Result<()> {
             .context("--project is required when --dev-notes is enabled")?;
         let root =
             auto_dev_pipeline::git::paths::resolve_dev_notes_root(args.dev_notes_root.as_ref())?;
-        let reviews_dir = {
-            auto_dev_pipeline::validation::validate_project_name(project)
-                .map_err(|e| anyhow::anyhow!(e))?;
-            auto_dev_pipeline::devnotes::paths(&root, project).reviews
-        };
+        auto_dev_pipeline::validation::validate_project_name(project)
+            .map_err(|e| anyhow::anyhow!(e))?;
 
-        // Find the most recent timestamp directory. A missing reviews/ dir
-        // (fresh project) is not an error: create it and fall through to the
-        // empty-plan path below.
-        if !reviews_dir.exists() {
-            fs::create_dir_all(&reviews_dir).with_context(|| {
-                format!("Failed to create reviews dir: {}", reviews_dir.display())
-            })?;
-        }
-        let latest_dir = fs::read_dir(&reviews_dir)
-            .with_context(|| format!("Failed to read reviews dir: {}", reviews_dir.display()))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_dir())
-            .map(|e| e.path())
-            .max();
+        if let (Some(input_dir), Some(output_path)) = (args.input_dir.clone(), args.output.clone())
+        {
+            log::log("dev-notes mode enabled (explicit --input-dir/--output win)");
+            log::log(&format!("Input:  {}", input_dir.display()));
+            log::log(&format!("Output: {}", output_path.display()));
+            (input_dir, output_path)
+        } else {
+            let reviews_dir = auto_dev_pipeline::devnotes::paths(&root, project).reviews;
 
-        let (input_dir, timestamp) = match latest_dir {
-            Some(dir) => (
-                dir.clone(),
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-            ),
-            None => {
-                // Keep the empty-plan promise: no review directories under an
-                // existing reviews/ means a fresh project — emit the empty
-                // plan instead of erroring.
-                log::warn(&format!(
-                    "No review directories found in {} — generating empty plan",
-                    reviews_dir.display()
-                ));
-                (reviews_dir.clone(), "empty".to_string())
+            // Find the most recent timestamp directory. A missing reviews/ dir
+            // (fresh project) is not an error: create it and fall through to
+            // the empty-plan path below.
+            if !reviews_dir.exists() {
+                fs::create_dir_all(&reviews_dir).with_context(|| {
+                    format!("Failed to create reviews dir: {}", reviews_dir.display())
+                })?;
             }
-        };
-        let plans_dir = auto_dev_pipeline::devnotes::paths(&root, project).plans;
-        fs::create_dir_all(&plans_dir)?;
-        let output_path = plans_dir.join(format!("{}-plan.md", timestamp));
+            let latest_dir = fs::read_dir(&reviews_dir)
+                .with_context(|| format!("Failed to read reviews dir: {}", reviews_dir.display()))?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.path())
+                .max();
 
-        log::log("dev-notes mode enabled");
-        log::log(&format!("Input:  {}", input_dir.display()));
-        log::log(&format!("Output: {}", output_path.display()));
+            let (input_dir, timestamp) = match latest_dir {
+                Some(dir) => (
+                    dir.clone(),
+                    dir.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                ),
+                None => {
+                    // Keep the empty-plan promise: no review directories under
+                    // an existing reviews/ means a fresh project — emit the
+                    // empty plan instead of erroring.
+                    log::warn(&format!(
+                        "No review directories found in {} — generating empty plan",
+                        reviews_dir.display()
+                    ));
+                    (reviews_dir.clone(), "empty".to_string())
+                }
+            };
+            let plans_dir = auto_dev_pipeline::devnotes::paths(&root, project).plans;
+            fs::create_dir_all(&plans_dir)?;
+            let output_path = plans_dir.join(format!("{}-plan.md", timestamp));
 
-        (input_dir, output_path)
+            log::log("dev-notes mode enabled (auto-resolved latest review timestamp)");
+            log::log(&format!("Input:  {}", input_dir.display()));
+            log::log(&format!("Output: {}", output_path.display()));
+
+            (input_dir, output_path)
+        }
     } else {
         let input_dir = args
             .input_dir

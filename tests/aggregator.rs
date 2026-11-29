@@ -105,6 +105,90 @@ fn integration_review_aggregator_produces_plan() {
     );
 }
 
+/// Regression (dogfood cycle 2, Fix 1): with `--dev-notes`, explicit
+/// `--input-dir` and `--output` must win over auto-resolution. The pipeline
+/// passes both paths; re-deriving the latest `reviews/<ts>/` and
+/// `<ts>-plan.md` made it report a plan that was never written.
+#[test]
+fn integration_review_aggregator_explicit_paths_win_over_dev_notes() {
+    let td = TempDir::new("aggregator-explicit");
+    let project = "explicitproj";
+    let explicit_ts = "20260101_000000";
+    let latest_ts = "20260102_000000";
+
+    let explicit_dir = td.path.join(project).join("reviews").join(explicit_ts);
+    let latest_dir = td.path.join(project).join("reviews").join(latest_ts);
+    fs::create_dir_all(&explicit_dir).unwrap();
+    fs::create_dir_all(&latest_dir).unwrap();
+    fs::write(
+        explicit_dir.join("code-review.md"),
+        "### [CRITICAL] explicit input finding\nFile: `src/old.rs`\nDescription: from the explicit input dir\n",
+    )
+    .unwrap();
+    fs::write(
+        latest_dir.join("code-review.md"),
+        "### [CRITICAL] auto input finding\nFile: `src/new.rs`\nDescription: from the lexicographically latest dir\n",
+    )
+    .unwrap();
+
+    let explicit_output = td.path.join("custom").join("explicit-plan.md");
+    fs::create_dir_all(explicit_output.parent().unwrap()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_review-aggregator"))
+        .args([
+            "--dev-notes",
+            "--dev-notes-root",
+            td.path.to_str().unwrap(),
+            "--project",
+            project,
+            "--input-dir",
+            explicit_dir.to_str().unwrap(),
+            "--output",
+            explicit_output.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn review-aggregator");
+    assert!(
+        out.status.success(),
+        "review-aggregator exited non-zero\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("explicit --input-dir/--output win"),
+        "aggregator should log that explicit paths won, got:\n{stderr}"
+    );
+
+    let plan = fs::read_to_string(&explicit_output).expect("explicit output plan not written");
+    assert!(
+        plan.contains("explicit input finding"),
+        "explicit input dir was ignored:\n{plan}"
+    );
+    assert!(
+        !plan.contains("auto input finding"),
+        "aggregator read the latest dir instead of the explicit input dir:\n{plan}"
+    );
+    assert!(
+        explicit_output.with_extension("json").is_file(),
+        "sidecar must be written next to the explicit output"
+    );
+
+    // Auto-resolved plan for the latest timestamp must not exist: nothing
+    // should be written to the dev-notes plans dir in explicit mode.
+    let auto_plan = td
+        .path
+        .join(project)
+        .join("plans")
+        .join(format!("{}-plan.md", latest_ts));
+    assert!(
+        !auto_plan.exists(),
+        "auto-resolved plan was written despite explicit paths: {}",
+        auto_plan.display()
+    );
+}
+
 /// JSON sidecar (architecture plan Task 2): alongside `<ts>-plan.md` the
 /// aggregator must write `<ts>-plan.json`, a machine-readable mirror whose
 /// items match what the markdown parser extracts from the md plan.

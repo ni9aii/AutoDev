@@ -84,7 +84,7 @@ If you installed the binaries (`cargo build --release`), `run-pipeline` can
 orchestrate the whole pipeline for you:
 
 ```bash
-# Full pipeline (agent-native inside the binary; delegate_task mode is the default)
+# Full pipeline up to execute instructions; stops before verify (resume `verify`)
 run-pipeline /path/to/project full --project myproject
 
 # Review only
@@ -269,6 +269,12 @@ Guarantees (see `docs/jev-classification.md` for details):
 Result: a plan in `$DEV_NOTES_ROOT/<project>/plans/<timestamp>-plan.md` with
 "Do Now" and "Defer" sections.
 
+With `--dev-notes`, the aggregator auto-resolves the latest
+`reviews/<timestamp>/` directory and writes `<timestamp>-plan.md` **only when
+no explicit paths are supplied**. If both `--input-dir` and `--output` are
+passed, those paths are used verbatim — this is what `run-pipeline` does, so
+the plan path it reports is the file that was actually written.
+
 ### `execute` — apply fixes
 
 Read the latest plan from `$DEV_NOTES_ROOT/<project>/plans/`. For each fix in the
@@ -282,9 +288,20 @@ Read the latest plan from `$DEV_NOTES_ROOT/<project>/plans/`. For each fix in th
 Before declaring any fix complete, walk the hard rules in
 `references/rust-conventions.md` over your own diff.
 
-### `full` — full pipeline
+### `full` — review → plan → execute (then stop)
 
-`review` → `plan` → `execute` → `verify` → (optionally) `release`.
+`full` prints review instructions, aggregates the pre-existing review
+reports, and prints the execute instructions. It deliberately **stops before
+verify**: verifying the unmodified tree would report a false readiness signal.
+Apply the fixes, then resume with the pinned timestamp:
+
+```bash
+AUTO_DEV_TIMESTAMP=<run-ts> run-pipeline /path/to/project verify --project myproject
+```
+
+`plan` is resume-only in the same sense: it requires review reports to already
+exist. If they are missing, it fails with the exact command to run after the
+reviewers finish (pin the same timestamp via `AUTO_DEV_TIMESTAMP`).
 
 ### `verify` — check
 
@@ -332,7 +349,10 @@ Reviewer output files are named `<role>-review.md` (code, security,
 architecture, devops) and live directly inside the run's timestamped
 directory — never flat under `reviews/`, never with a date-suffixed filename.
 The `plan` phase aggregates exactly the latest `<YYYYMMDD_HHMMSS>/`
-subdirectory.
+subdirectory **when paths are auto-resolved**. Explicit `--input-dir` and
+`--output` (as passed by `run-pipeline`) always win over that auto-resolution,
+and `run-pipeline` verifies the expected plan artifact exists before
+reporting success.
 
 ## References
 
