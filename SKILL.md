@@ -87,6 +87,10 @@ orchestrate the whole pipeline for you:
 # Full pipeline up to execute instructions; stops before verify (resume `verify`)
 run-pipeline /path/to/project full --project myproject
 
+# Resume after applying the fixes: local tests + CI check, against the
+# pinned run. This is exactly the command `full` prints before it stops.
+AUTO_DEV_TIMESTAMP=<run-ts> run-pipeline /path/to/project verify --project myproject --dev-notes-root $DEV_NOTES_ROOT
+
 # Review only
 run-pipeline /path/to/project review --project myproject
 
@@ -120,6 +124,7 @@ Binaries install to `target/release/`. `cargo install --path .` puts
 ├── lib.rs
 ├── log.rs
 ├── markdown.rs
+├── metrics.rs
 ├── plan.rs
 ├── process.rs
 ├── severity.rs
@@ -305,6 +310,16 @@ reviewers finish (pin the same timestamp via `AUTO_DEV_TIMESTAMP`).
 
 ### `verify` — check
 
+Resume phase for `full` (run it after the fixes are applied, pinned to the
+same timestamp) — runs the local test suite and the CI check, and files the
+CI report under the dev-notes root it is given:
+
+```bash
+AUTO_DEV_TIMESTAMP=<run-ts> run-pipeline /path/to/project verify --project myproject --dev-notes-root $DEV_NOTES_ROOT
+```
+
+Or drive the checker directly:
+
 ```bash
 ci-check <project-path> --dev-notes --project <project-name> --dev-notes-root $DEV_NOTES_ROOT
 ```
@@ -341,8 +356,10 @@ $DEV_NOTES_ROOT/
     ├── plans/
     │   ├── YYYYMMDD_HHMMSS-plan.md     ← human-readable plan
     │   └── YYYYMMDD_HHMMSS-plan.json   ← machine-readable sidecar (prefer for parsing)
-    └── ci-reports/
-        └── YYYYMMDD_HHMMSS-ci-status.md
+    ├── ci-reports/
+    │   └── YYYYMMDD_HHMMSS-ci-status.md
+    └── metrics/
+        └── metrics.jsonl               ← observational per-run metrics (run-pipeline only)
 ```
 
 Reviewer output files are named `<role>-review.md` (code, security,
@@ -353,6 +370,36 @@ subdirectory **when paths are auto-resolved**. Explicit `--input-dir` and
 `--output` (as passed by `run-pipeline`) always win over that auto-resolution,
 and `run-pipeline` verifies the expected plan artifact exists before
 reporting success.
+
+## Cost-Efficiency Metrics (observational)
+
+Every successful `run-pipeline` run appends one JSON line to
+`$DEV_NOTES_ROOT/<project>/metrics/metrics.jsonl`: the wall-clock time each
+executed phase took inside `run-pipeline`, plus three **optional** inputs the
+operator can pass when they know them:
+
+```bash
+run-pipeline /path/to/project full --project myproject \
+  --confirmed-fixes 3 --regressions 1 --cost-usd 0.42
+```
+
+| Flag                    | Recorded as                        |
+|-------------------------|------------------------------------|
+| `--confirmed-fixes <N>` | fixes confirmed after verification |
+| `--regressions <N>`     | regressions observed after verification |
+| `--cost-usd <FLOAT>`    | approximate cost of the cycle in USD |
+
+Each line derives `net_fixes` (`confirmed − regressions`) and
+`net_fixes_per_minute` (from the measured phase time); omitted inputs stay
+`null` — numbers are never invented. Record format:
+`references/dev-notes-schema.md`.
+
+**Metrics are OBSERVATIONAL.** They exist to accumulate observations across
+cycles so a human can judge overall effectiveness. There are **no thresholds,
+no gating, no warnings, and no automatic decisions** based on them: nothing
+reads the file back, and a run never fails because a metric could not be
+recorded. Timings cover only what `run-pipeline` itself executes — review and
+fix work happens in the agent, outside the process.
 
 ## References
 

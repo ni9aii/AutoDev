@@ -17,8 +17,10 @@ $DEV_NOTES_ROOT/
     ├── plans/
     │   ├── YYYYMMDD_HHMMSS-plan.md
     │   └── YYYYMMDD_HHMMSS-plan.json
-    └── ci-reports/
-        └── YYYYMMDD_HHMMSS-ci-status.md
+    ├── ci-reports/
+    │   └── YYYYMMDD_HHMMSS-ci-status.md
+    └── metrics/
+        └── metrics.jsonl
 ```
 
 The timestamp directory (`YYYYMMDD_HHMMSS`) is the unit of a pipeline run:
@@ -41,3 +43,14 @@ Each aggregate run produces two files:
 Carried-over Defer items keep their provenance (`carried_from`, `attempt`).
 Items deferred three or more times are flagged WONTFIX candidates for human
 decision.
+
+## Metrics
+
+Every successful `run-pipeline` run appends one JSON line to
+`metrics/metrics.jsonl`: the wall-clock time of each phase it executed, plus
+the optional `--confirmed-fixes` / `--regressions` / `--cost-usd` inputs and
+the `net_fixes` / `net_fixes_per_minute` derived from them (omitted inputs
+stay `null`). The log is **observational** — there are no thresholds, nothing
+gates on it or warns about it, and a run never fails because a metric could
+not be recorded. Only `run-pipeline` writes it. The record format is specified
+in [references/dev-notes-schema.md](../references/dev-notes-schema.md#metrics-file).

@@ -19,9 +19,10 @@ native tools. The Rust binaries are optional accelerators.
 ### 1. Plan selection
 
 The skill picks a scope: `review`, `plan` (review + aggregate), `full`
-(review + aggregate + execute + verify), or `release`. For a fresh project
-start with `full`; for an iterative fix loop, run `full` repeatedly until CI is
-green and reviews are empty.
+(review + aggregate + execute — it stops before verify; apply the fixes and
+resume with `verify`), or `release`. For a fresh project start with `full`;
+for an iterative fix loop, run `full`, apply the fixes, resume with `verify`,
+and repeat until CI is green and reviews are empty.
 
 ### 2. Review (`delegate_task`, parallel)
 

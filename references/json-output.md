@@ -30,7 +30,7 @@ run-pipeline /path/to/project review --json 2>/dev/null
 | `status` | string | `"success"` when the pipeline completed without error. |
 | `version` | string | AutoDev package version (`CARGO_PKG_VERSION`). |
 | `project` | string | Absolute or relative path to the target project. |
-| `phase` | string | One of `review`, `plan`, `full`, `release`. |
+| `phase` | string | One of `review`, `plan`, `execute`, `full`, `verify`, `release`. |
 | `mode` | string | Always `"hermes"` (agent-orchestrated; kept for backward compatibility). |
 | `timestamp` | string | `YYYYMMDD_HHMMSS` of this run; also used in artifact paths. |
 | `output_dir` | string | Directory where this run's artifacts are written. |
@@ -48,3 +48,20 @@ run-pipeline /path/to/project review --json 2>/dev/null
  **not** that verification passed. Check for the additive
  `verification: "pending"` marker, then resume with `verify` after applying
  the fixes.
+- `verify` is a real phase: `phase: "verify"` with `status: "success"` means
+ the local test suite and the CI check both passed, and the summary carries
+ no `verification` marker.
+
+## Metrics are not in the summary
+
+The observational cost-efficiency flags (`--confirmed-fixes`,
+`--regressions`, `--cost-usd`) do **not** change the summary object: nothing
+is echoed to stdout and the shape above stays exactly as it is. Instead,
+every successful run of any phase appends one JSON line to
+`<dev_notes_root>/<project>/metrics/metrics.jsonl` (see
+[dev-notes-schema.md](dev-notes-schema.md#metrics-file) for the record). A
+`--json` consumer that wants the metrics reads that file; the run result is
+unaffected if the metric could not be recorded.
+
+Metrics are OBSERVATIONAL: no thresholds, no gating, and no automatic
+decisions are derived from them.

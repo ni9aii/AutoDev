@@ -24,9 +24,12 @@ $DEV_NOTES_ROOT/
     │       ├── architecture-review.md
     │       └── devops-review.md
     ├── plans/
-    │   └── <timestamp>-plan.md
-    └── ci-reports/
-        └── <timestamp>-ci-status.md
+    │   ├── <timestamp>-plan.md
+    │   └── <timestamp>-plan.json
+    ├── ci-reports/
+    │   └── <timestamp>-ci-status.md
+    └── metrics/
+        └── metrics.jsonl
 ```
 
 - `<project>` — any slug you pass via `--project` (e.g. `fresnel-beacon`).
@@ -173,3 +176,51 @@ origin-plan timestamp for items carried over from a previous plan, and
 
 `ci-check` writes a markdown report under `ci-reports/<timestamp>-ci-status.md`
 summarizing local test results and GitHub Actions CI status for the project.
+
+## Metrics file
+
+`run-pipeline` — and only `run-pipeline` — appends one JSON line per
+**successful** run to `<root>/<project>/metrics/metrics.jsonl`. The file is
+append-only: one run of any phase (`review`, `plan`, `execute`, `full`,
+`verify`, `release`) adds exactly one line, and a failed run adds nothing.
+
+```json
+{
+  "timestamp": "20260101_000000",
+  "recorded_at": "2026-11-30T02:26:00Z",
+  "project": "fresnel-beacon",
+  "phase": "full",
+  "phase_timings_ms": { "aggregate": 10, "execute": 0, "review": 0 },
+  "confirmed_fixes": 3,
+  "regressions": 1,
+  "cost_usd": 0.42,
+  "net_fixes": 2,
+  "net_fixes_per_minute": 12000.0
+}
+```
+
+| Field | Type | Source | Notes |
+|-------|------|--------|-------|
+| `timestamp` | string | run | `YYYYMMDD_HHMMSS` of the run — the same key as its `reviews/<timestamp>/` dir and `<timestamp>-plan.md`. |
+| `recorded_at` | string | clock | When the line was written, RFC 3339 UTC. |
+| `project` | string | `--project` / repo name | Same validated name as the directory. |
+| `phase` | string | CLI | The phase that ran. |
+| `phase_timings_ms` | object | measured | Wall-clock milliseconds per executed phase (`review`, `aggregate`, `execute`, `verify`, `release`). Only phases that actually ran are present; keys are sorted. |
+| `confirmed_fixes` | integer or `null` | `--confirmed-fixes <N>` | `null` when omitted. |
+| `regressions` | integer or `null` | `--regressions <N>` | `null` when omitted. |
+| `cost_usd` | number or `null` | `--cost-usd <FLOAT>` | `null` when omitted. |
+| `net_fixes` | integer or `null` | derived | `confirmed_fixes − regressions`; `null` when either input is missing. |
+| `net_fixes_per_minute` | number or `null` | derived | `net_fixes` per minute of *measured* phase time; `null` when `net_fixes` is unknown or the measured time is 0 ms. |
+
+**Observational only.** There are no thresholds: nothing in AutoDev reads this
+file back, gates on it, warns about it, or makes automatic decisions from it.
+A run never fails because a metric could not be recorded (that is only logged
+as a warning). Missing inputs stay `null` — numbers are never invented.
+
+Timing caveat: `phase_timings_ms` covers what `run-pipeline` itself executes.
+In agent-orchestrated mode the review and execute phases only *print*
+instructions — the reviewing and fixing happen in your agent, outside the
+process — so those entries are near zero, and `net_fixes_per_minute` is a
+per-minute-of-binary-time figure, not per minute of cycle effort. Compare
+lines with each other, across many cycles; do not read a single
+`net_fixes_per_minute` as an absolute productivity measure.
