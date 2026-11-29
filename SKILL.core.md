@@ -65,6 +65,13 @@ No external binaries required. This is the integration target for every harness
 surface — it never invokes an external binary, so it works regardless of any
 other tool's auth state.
 
+**Verified production patterns (2026-10-23, production tooling):**
+- A single AutoDev run can span multiple PRs: first PR merges all "Do Now" findings (6 items), second PR closes specific "Deferred" items (4 items: 2, 3, 6, 7).
+- `review-aggregator --carry-over-from` correctly carried unresolved Deferred items from the first plan into the second run — attempt counters increment, items carried 3+ times flagged as WONTFIX candidates.
+- The `ci-check` phase MUST run against the actual CI (GitHub Actions) not just local tests — self-hosted runner PATH/cargo-audit issues only surface on the fleet.
+- Clean clone verification on the merged `main` is the definitive "done" signal for the pipeline — not the CI run on the feature branch (which can diverge).
+- When CI fails on a specific node, reproduce locally on that node via SSH before debugging in CI — faster iteration (tested: e2e test 128s locally on a VPS node vs CI queue time).
+
 ### Rust-binary mode (optional accelerator)
 
 If you installed the binaries (`cargo build --release`), `run-pipeline` can
@@ -150,6 +157,7 @@ Binaries install to `target/release/`. `cargo install --path .` puts
 ├── iteration-2-patterns.md
 ├── json-output.md
 ├── plan-autodev-integration.md
+├── reviewer-triage.md
 ├── rust-conventions.md
 ├── skill-walkthrough.md
 ├── troubleshooting.md
@@ -314,6 +322,7 @@ subdirectory.
 | `references/iteration-2-patterns.md` | Report parser patterns, Do Now/Defer, regression checklist |
 | `references/rust-conventions.md` | The user's Rust quality bar: hard rules, style, process — reviewers and executors load this |
 | `references/agents-md-bootstrap.md` | Phase-0 AGENTS.md protocol + template for target repos |
+| `references/reviewer-triage.md` | Reviewers on cheap/free models: model pinning, load discipline, mandatory triage before execute |
 | `references/troubleshooting.md` | FAQ: Claude auth, empty reviews, dev-notes not found |
 | `references/git-sync-checklist.md` | Pre/post-work git sync steps |
 
