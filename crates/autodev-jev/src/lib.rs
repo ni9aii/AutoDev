@@ -203,25 +203,33 @@ fn ask_batch(
     for (i, finding) in findings.iter().enumerate() {
         let answer = result.answers.get(&format!("{CHOICE_ID}_{i}"));
         let classification = match answer {
-            Some(kunobi_jev::Answer::Choice(c)) => {
-                let verdict = match c.choice.as_str() {
-                    "do_now" => Verdict::DoNow,
-                    _ => Verdict::Defer,
-                };
-                if c.confidence >= CONFIDENCE_GATE {
-                    Classification {
-                        verdict,
+            Some(kunobi_jev::Answer::Choice(c)) if c.confidence >= CONFIDENCE_GATE => {
+                match c.choice.as_str() {
+                    // Only the two labels the question actually offers may
+                    // become a confident Jev verdict. An unknown label used
+                    // to fall through to "defer" and was recorded as Jev.
+                    "do_now" => Classification {
+                        verdict: Verdict::DoNow,
                         source: ClassificationSource::Jev,
                         confidence: Some(c.confidence),
-                    }
-                } else {
-                    Classification {
+                    },
+                    "defer" => Classification {
+                        verdict: Verdict::Defer,
+                        source: ClassificationSource::Jev,
+                        confidence: Some(c.confidence),
+                    },
+                    _ => Classification {
                         verdict: finding.heuristic_hint,
                         source: ClassificationSource::HeuristicFallback,
                         confidence: Some(c.confidence),
-                    }
+                    },
                 }
             }
+            Some(kunobi_jev::Answer::Choice(c)) => Classification {
+                verdict: finding.heuristic_hint,
+                source: ClassificationSource::HeuristicFallback,
+                confidence: Some(c.confidence),
+            },
             // Wrong answer type or missing answer: fall back per finding.
             _ => Classification {
                 verdict: finding.heuristic_hint,
@@ -402,6 +410,28 @@ mod tests {
         assert_eq!(out[1].source, ClassificationSource::HeuristicFallback);
         assert_eq!(out[1].verdict, Verdict::DoNow);
         assert_eq!(out[1].confidence, None);
+    }
+
+    #[test]
+    fn unknown_choice_label_never_becomes_confident_defer() {
+        use kunobi_jev::Answer;
+        let base = FakeSystemOne::new().answer(
+            "triage_0",
+            Answer::Choice(kunobi_jev::ChoiceAnswer {
+                choice: "maybe".into(),
+                confidence: 0.95,
+                probabilities: Default::default(),
+            }),
+        );
+        let fake = FakeAsk { inner: base };
+        let findings = vec![finding("needs refactor", Verdict::DoNow)];
+        let out = classify_with(&fake, &findings);
+        assert_eq!(
+            out[0].verdict,
+            Verdict::DoNow,
+            "heuristic hint must survive"
+        );
+        assert_eq!(out[0].source, ClassificationSource::HeuristicFallback);
     }
 
     #[test]
