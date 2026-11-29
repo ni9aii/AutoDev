@@ -257,6 +257,11 @@ Guarantees (see `docs/jev-classification.md` for details):
 
 - Off by default; without the flag the output is identical to the
   heuristic-only run.
+- With the flag, semantically duplicated findings are merged before
+  classification: only deterministic candidates (same file or shared title
+  tokens) are asked about, one batched request, `duplicate` accepted only
+  at confidence ≥ 0.6, first occurrence wins, and every failure keeps
+  both findings.
 - Any Jev failure (no `TYPESAFE_API_KEY`, network error, low confidence
   < 0.6) keeps the heuristic verdict and marks the item
   `heuristic_fallback`. The pipeline never breaks because of Jev.

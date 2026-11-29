@@ -9,7 +9,8 @@ byte-identical to the heuristic-only run.
 
 1. Findings are parsed and deduplicated exactly as before; the heuristic
    (`severity + file + no-refactor-keywords`) assigns every finding an
-   initial `do_now` / `defer` verdict.
+   initial `do_now` / `defer` verdict. With `--jev`, a second pass merges
+   semantic near-duplicates before classification (see below).
 2. With `--jev`, ONE System One request is sent for the whole run: the
    state carries every finding (severity, title, description, file) and
    each question is self-contained — the finding's own data is quoted in
@@ -27,6 +28,29 @@ byte-identical to the heuristic-only run.
      sidecars and no-flag runs deserialize unchanged.
    `do_now` remains the single field consumers should act on;
    `classification_source` is informational.
+
+## Near-duplicate dedup (`--jev` only)
+
+Exact dedup only removes `severity|title|file` matches, so two reviewers
+describing the same defect with different words can both reach the plan.
+When `--jev` is on, the aggregator asks Jev about candidate pairs **before**
+the classification batch:
+
+- **Candidates** are chosen by a cheap deterministic prefilter: normalized
+  file equality or at least two shared title tokens (length ≥ 4). At most
+  24 pairs per run and 3 per finding are asked about.
+- **One request** carries all candidate pairs. Each question quotes both
+  findings in full, so answers cannot be misaligned across pairs.
+- **A pair is merged** only when Jev answers `duplicate` with confidence
+  ≥ 0.6. Missing key, transport error, low confidence, unknown/wrong answer
+  type all mean `distinct`: both findings survive. Jev never drops a
+  finding because it is unavailable.
+- **First occurrence wins**: the kept finding retains its reviewer role
+  (rendered as `**Source:** <role> Reviewer`), severity, file, line and
+  heuristic verdict. Its description is not rewritten. The removed
+  reviewer's provenance is not retained — the same policy as exact dedup.
+- **Without `--jev`** the output is unchanged: no extra request, no
+  dedup beyond the original exact pass.
 
 ## Configuration
 
@@ -51,13 +75,14 @@ plan is identical to a no-flag run.
 
 ## Implementation notes
 
-- Client: [kunobi-jev](https://crates.io/crates/kunobi-jev) 0.2
+- Client: [kunobi-jev](https://crates.io/crates/kunobi-jev) 0.3
   (blocking client, rustls), wrapped in the `autodev-jev` workspace
   crate behind an `AskJev` trait so tests inject the fake.
 - Multi-question batches must use **self-contained questions**: asking
   the model to map "finding #N" onto an array position in the state
   returns answers for the wrong findings (observed live during dogfood;
   see the dev-notes dogfood report for the before/after numbers).
-- Lockfile maintenance note: `cargo test` (root package only) counts
-  116 tests; the workspace-wide count is 124 — `tools/gen-structure.sh`
-  uses the latter.
+- CI runs `cargo test --workspace --locked`, so the `autodev-jev` crate's
+  tests gate PRs too. `tools/gen-structure.sh` uses that workspace count
+  for the test counter in `AGENTS.md`; a root-only `cargo test` reports a
+  smaller number because it skips the crate.
