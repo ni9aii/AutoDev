@@ -21,6 +21,10 @@ enum Phase {
     /// (resume/re-run execution after an interrupted run; pin the run with
     /// AUTO_DEV_TIMESTAMP so the plan file `<ts>-plan.md` is found)
     Execute,
+    /// Run verify phase only (local tests + CI check) against the fixes you
+    /// just applied; pin the run with AUTO_DEV_TIMESTAMP. This is the resume
+    /// command `full` prints before it stops
+    Verify,
     /// Run release phase (create git tag)
     Release,
 }
@@ -32,6 +36,7 @@ impl std::fmt::Display for Phase {
             Phase::Review => write!(f, "review"),
             Phase::Plan => write!(f, "plan"),
             Phase::Execute => write!(f, "execute"),
+            Phase::Verify => write!(f, "verify"),
             Phase::Release => write!(f, "release"),
         }
     }
@@ -65,6 +70,18 @@ struct Args {
     /// Emit a machine-readable JSON summary instead of the human log tail
     #[arg(long, default_value = "false")]
     json: bool,
+
+    /// Fixes confirmed after verification (observational metric only)
+    #[arg(long)]
+    confirmed_fixes: Option<i64>,
+
+    /// Regressions observed after verification (observational metric only)
+    #[arg(long)]
+    regressions: Option<i64>,
+
+    /// Approximate cost of this cycle in USD (observational metric only)
+    #[arg(long)]
+    cost_usd: Option<f64>,
 }
 
 fn main() -> Result<()> {
@@ -85,7 +102,46 @@ mod tests {
         assert_eq!(Phase::Review.to_string(), "review");
         assert_eq!(Phase::Plan.to_string(), "plan");
         assert_eq!(Phase::Execute.to_string(), "execute");
+        assert_eq!(Phase::Verify.to_string(), "verify");
         assert_eq!(Phase::Release.to_string(), "release");
+    }
+
+    /// The resume command `full` prints (`run-pipeline <path> verify
+    /// --project … --dev-notes-root …`) must parse: `verify` is a real
+    /// phase value, and the metrics flags are all optional.
+    #[test]
+    fn test_args_parse_verify_resume_command_with_metric_flags() {
+        let args = Args::parse_from([
+            "run-pipeline",
+            "/tmp/project",
+            "verify",
+            "--project",
+            "my-project",
+            "--dev-notes-root",
+            "/tmp/notes",
+            "--confirmed-fixes",
+            "3",
+            "--regressions",
+            "1",
+            "--cost-usd",
+            "0.42",
+        ]);
+        assert_eq!(args.phase, Phase::Verify);
+        assert_eq!(args.project.as_deref(), Some("my-project"));
+        assert_eq!(args.confirmed_fixes, Some(3));
+        assert_eq!(args.regressions, Some(1));
+        assert_eq!(args.cost_usd, Some(0.42));
+    }
+
+    /// Without the metric flags every cost-efficiency input stays `None`, so
+    /// the recorded metric carries `null`s instead of invented numbers.
+    #[test]
+    fn test_args_metric_flags_default_to_none() {
+        let args = Args::parse_from(["run-pipeline", ".", "full"]);
+        assert_eq!(args.phase, Phase::Full);
+        assert_eq!(args.confirmed_fixes, None);
+        assert_eq!(args.regressions, None);
+        assert_eq!(args.cost_usd, None);
     }
 
     #[test]

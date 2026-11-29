@@ -10,6 +10,7 @@
 ├── lib.rs
 ├── log.rs
 ├── markdown.rs
+├── metrics.rs
 ├── plan.rs
 ├── process.rs
 ├── severity.rs

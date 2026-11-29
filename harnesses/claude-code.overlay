@@ -5,7 +5,7 @@ version: 1.0.0
 author: ni9aii
 license: MIT
 @@INVOKE@@
-Invoke from Claude Code with `/autodev [review|plan|execute|full] <project-name> [project-path]`.
+Invoke from Claude Code with `/autodev [review|plan|execute|full|verify] <project-name> [project-path]`.
 - `project-name` — matches the directory under `dev-notes`.
 - `project-path` — path to the repo (defaults to the current directory).
 @@REVIEWERS@@

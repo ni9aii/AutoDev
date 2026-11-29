@@ -9,12 +9,16 @@ impl Pipeline {
         // Run local tests (non-fatal: a missing runner is only a warning)
         self.run_local_tests()?;
 
-        // Check CI status
+        // Check CI status. The dev-notes root is forwarded explicitly: the
+        // companion must file its CI report under the root this run was
+        // given (`verify --dev-notes-root …`), not under its own
+        // `$DEV_NOTES_ROOT` / `~/Notes/dev-notes` default.
         log::log("Checking CI status...");
         let req = auto_dev_pipeline::bin_contract::CiCheckRequest {
             project_path: self.project_path.clone(),
             project: self.project_name.clone(),
             dev_notes: true,
+            dev_notes_root: Some(self.dev_notes_root.clone()),
         };
         let args = req.to_args();
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();

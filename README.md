@@ -71,7 +71,8 @@ run-pipeline /path/to/project full --project myproject      # review → plan �
 ```
 
 Each run leaves a timestamped trail under `$DEV_NOTES_ROOT/<project>/`
-(reviews, plans as `.md` + machine-readable `.json`, CI reports).
+(reviews, plans as `.md` + machine-readable `.json`, CI reports, and an
+observational `metrics/metrics.jsonl`).
 
 `full` is resume-oriented: it prints review instructions, aggregates the
 pre-existing review reports, prints the execute instructions, and then **stops
@@ -82,11 +83,46 @@ signal. Apply the fixes, then resume with the same pinned timestamp:
 AUTO_DEV_TIMESTAMP=<run-ts> run-pipeline /path/to/project verify --project myproject
 ```
 
+`verify` is a real `run-pipeline` phase (exactly the command `full` prints
+before it stops): it runs the local test suite and the CI check, files the CI
+report under the dev-notes root you pass, and exits non-zero if either fails.
+
 `plan` is resume-only in the same sense: it requires review reports to already
 exist. If they are missing it fails with the exact command to run after the
 reviewers finish. Explicit `--input-dir`/`--output` always win over `--dev-notes`
 auto-resolution, so the plan path reported by `run-pipeline` is the path that
 was actually written.
+
+## Cost-efficiency metrics (observational)
+
+Every successful `run-pipeline` run appends one JSON line to
+`$DEV_NOTES_ROOT/<project>/metrics/metrics.jsonl`. The line records the
+wall-clock time each executed phase took, plus three **optional** inputs you
+can pass when you know them:
+
+```bash
+run-pipeline /path/to/project full --project myproject \
+  --confirmed-fixes 3 --regressions 1 --cost-usd 0.42
+```
+
+| Flag                    | Recorded as                      |
+|-------------------------|----------------------------------|
+| `--confirmed-fixes <N>` | fixes confirmed after verification |
+| `--regressions <N>`     | regressions observed after verification |
+| `--cost-usd <FLOAT>`    | approximate cost of the cycle in USD |
+
+Each line also derives `net_fixes` (`confirmed − regressions`) and
+`net_fixes_per_minute` (from the measured phase time). Omitted inputs stay
+`null` — numbers are never invented. The exact record is documented in
+[references/dev-notes-schema.md](references/dev-notes-schema.md#metrics-file).
+
+**Metrics are OBSERVATIONAL.** They exist so observations accumulate across
+cycles and you can judge overall effectiveness yourself. AutoDev applies
+**no thresholds, no gating, no warnings, and no automatic decisions** based on
+them: nothing reads the file back, and a run never fails because a metric
+could not be recorded. Note that the timings cover only what `run-pipeline`
+itself executes (the aggregator, `ci-check` and release steps) — review and
+fix work happens in your agent, outside the process.
 
 ## Documentation
 

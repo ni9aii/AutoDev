@@ -57,12 +57,18 @@ impl AggregateRequest {
     }
 }
 
-/// Typed request for the `ci-check` companion.
+/// Typed request for the `ci-check` companion. Renders the exact CLI arg
+/// vector the companion parses (`<project-path>`, optional `--project`,
+/// `--dev-notes` with an optional `--dev-notes-root`).
 #[derive(Clone, Debug)]
 pub struct CiCheckRequest {
     pub project_path: PathBuf,
     pub project: Option<String>,
     pub dev_notes: bool,
+    /// Forwarded with `--dev-notes` (same contract as the aggregator) so the
+    /// companion writes its report under the root the pipeline was given
+    /// instead of re-resolving `$DEV_NOTES_ROOT` / `~/Notes/dev-notes`.
+    pub dev_notes_root: Option<PathBuf>,
 }
 
 impl CiCheckRequest {
@@ -74,6 +80,10 @@ impl CiCheckRequest {
         }
         if self.dev_notes {
             a.push("--dev-notes".to_string());
+            if let Some(root) = &self.dev_notes_root {
+                a.push("--dev-notes-root".to_string());
+                a.push(root.display().to_string());
+            }
         }
         a
     }
@@ -105,5 +115,35 @@ mod tests {
         assert_eq!(args[1], "/tmp/r");
         assert!(args.contains(&"--dev-notes".to_string()));
         assert!(args.contains(&"--project".to_string()));
+    }
+
+    #[test]
+    fn test_ci_check_request_forwards_dev_notes_root() {
+        let req = CiCheckRequest {
+            project_path: "/tmp/p".into(),
+            project: Some("proj".into()),
+            dev_notes: true,
+            dev_notes_root: Some("/dn".into()),
+        };
+        let args = req.to_args();
+        assert_eq!(args[0], "/tmp/p");
+        // The root always follows the --dev-notes flag it qualifies, and
+        // nothing comes after it.
+        let flag = args.iter().position(|a| a == "--dev-notes").unwrap();
+        assert_eq!(args[flag + 1], "--dev-notes-root");
+        assert_eq!(args[flag + 2], "/dn");
+        assert_eq!(args.len(), flag + 3);
+    }
+
+    #[test]
+    fn test_ci_check_request_omits_root_and_notes_when_unset() {
+        let req = CiCheckRequest {
+            project_path: "/tmp/p".into(),
+            project: None,
+            dev_notes: false,
+            dev_notes_root: Some("/dn".into()),
+        };
+        // Without --dev-notes there is nothing for the root to qualify.
+        assert_eq!(req.to_args(), vec!["/tmp/p".to_string()]);
     }
 }

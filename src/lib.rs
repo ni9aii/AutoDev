@@ -21,3 +21,5 @@ pub mod plan;
 pub mod github;
 
 pub mod devnotes;
+
+pub mod metrics;

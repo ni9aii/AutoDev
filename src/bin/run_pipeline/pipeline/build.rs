@@ -36,6 +36,12 @@ pub(crate) struct Pipeline {
     pub(crate) output_dir: PathBuf,
     pub(crate) dev_notes_root: PathBuf,
     pub(crate) json: bool,
+    /// Optional cost-efficiency inputs (`--confirmed-fixes`, `--regressions`,
+    /// `--cost-usd`). Purely observational: recorded in the metrics log after
+    /// a successful run, never used to gate, warn, or decide anything.
+    pub(crate) confirmed_fixes: Option<i64>,
+    pub(crate) regressions: Option<i64>,
+    pub(crate) cost_usd: Option<f64>,
     pub(crate) runner: Box<dyn ProcessRunner>,
     /// GitHub API client (production reqwest wrapper; mocked in tests so the
     /// release phase never touches the network under test).
@@ -78,6 +84,9 @@ impl Pipeline {
             output_dir,
             dev_notes_root,
             json: args.json,
+            confirmed_fixes: args.confirmed_fixes,
+            regressions: args.regressions,
+            cost_usd: args.cost_usd,
             runner: Box::new(SystemRunner),
             http: Box::new(auto_dev_pipeline::github::ReqwestHttpClient),
         })
@@ -98,6 +107,9 @@ impl Pipeline {
             output_dir: std::path::PathBuf::from("."),
             dev_notes_root: std::path::PathBuf::from("."),
             json: false,
+            confirmed_fixes: None,
+            regressions: None,
+            cost_usd: None,
             runner,
             http: Box::new(auto_dev_pipeline::github::ReqwestHttpClient),
         }
