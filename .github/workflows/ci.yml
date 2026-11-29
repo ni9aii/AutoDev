@@ -63,7 +63,7 @@ jobs:
         run: cargo clippy --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked --verbose
+        run: cargo test --workspace --locked --verbose
 
       - name: Build release
         run: cargo build --locked --release
