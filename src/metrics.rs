@@ -51,6 +51,11 @@ pub struct CycleMetric {
     /// `net_fixes` per minute of measured phase time; `null` when
     /// `net_fixes` is unknown or the measured time is 0 ms.
     pub net_fixes_per_minute: Option<f64>,
+    /// `"pending"` when this row was written by a `full` run that stopped
+    /// after execute instructions. Absent for single-phase runs and for the
+    /// resumed `verify`, so a paused cycle is not mistaken for a finished one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
 }
 
 impl CycleMetric {
@@ -79,6 +84,7 @@ impl CycleMetric {
             cost_usd,
             net_fixes: net,
             net_fixes_per_minute,
+            verification: None,
         }
     }
 }

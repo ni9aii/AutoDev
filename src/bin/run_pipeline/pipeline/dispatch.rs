@@ -54,7 +54,7 @@ fn timed<T>(
 /// anything — there are no thresholds.
 fn record_metrics(pipeline: &Pipeline, timings: &BTreeMap<String, u128>) {
     let project = pipeline.project_name.as_deref().unwrap_or("unknown");
-    let metric = CycleMetric::new(
+    let mut metric = CycleMetric::new(
         &pipeline.timestamp,
         project,
         pipeline.phase.to_string(),
@@ -63,6 +63,12 @@ fn record_metrics(pipeline: &Pipeline, timings: &BTreeMap<String, u128>) {
         pipeline.regressions,
         pipeline.cost_usd,
     );
+    // A paused `full` and a finished cycle are different observations even
+    // when they share a pinned timestamp. Mark the paused row so an external
+    // reader of metrics.jsonl can tell them apart.
+    if matches!(pipeline.phase, crate::Phase::Full) {
+        metric.verification = Some("pending".to_string());
+    }
     match metrics::append_metric(&pipeline.dev_notes_root, project, &metric) {
         Ok(path) => log::log(&format!("Metrics recorded: {}", path.display())),
         Err(e) => log::warn(&format!(
@@ -231,6 +237,26 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_full_metric_marks_verification_pending() {
+        let project_path = git_project("full-pending");
+        let root = test_dir("full-pending-root");
+        let mut p = Pipeline::test_default(Box::new(SystemRunner));
+        p.phase = Phase::Full;
+        p.project_path = project_path;
+        p.project_name = Some("proj".to_string());
+        p.dev_notes_root = root.clone();
+        p.timestamp = "20260101_000000".to_string();
+
+        let timings = BTreeMap::from([("aggregate".to_string(), 12u128)]);
+        record_metrics(&p, &timings);
+
+        let lines = read_metrics(&root, "proj");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["phase"], "full");
+        assert_eq!(lines[0]["verification"], "pending");
+    }
+
+    #[test]
     fn dispatch_records_review_phase_with_supplied_inputs() {
         let project_path = git_project("review");
         let root = test_dir("review-root");
@@ -256,6 +282,10 @@ mod tests {
         assert_eq!(m["regressions"], 1);
         assert_eq!(m["net_fixes"], 2);
         assert_eq!(m["cost_usd"], 0.5);
+        assert!(
+            m.get("verification").is_none(),
+            "single-phase run is not paused"
+        );
         assert_eq!(timing_keys(m), vec!["review".to_string()]);
         assert!(m["phase_timings_ms"]["review"].is_u64());
         // Derived rate is either consistent with the measured time or null

@@ -3,6 +3,17 @@ use anyhow::Result;
 use auto_dev_pipeline::log;
 use std::path::PathBuf;
 
+/// Finding format required by `review-aggregator`. Reviewers run as external
+/// agents; without the schema in the generated prompt a copied instruction
+/// produces prose reports that parse to zero findings.
+const FINDING_SCHEMA: &str = "Write a markdown report with one heading per finding, in this exact format:\n\
+### [CRITICAL] Short title\n\
+Description with concrete consequence. File: `path/to/file.ext`. Line: 42.\n\n\
+### [IMPORTANT] ...\n\
+### [MINOR] ...\n\
+Use only CRITICAL, IMPORTANT or MINOR as the severity. Include a real File: and Line: for every finding.\n\
+No preamble, no JSON, no tables.";
+
 impl Pipeline {
     /// Review phase: print delegate_task instructions for the orchestrating
     /// agent (one call per reviewer, sequential to avoid rate limits).
@@ -58,6 +69,8 @@ impl Pipeline {
             eprintln!("    context=\"\"\"");
             eprintln!("    PROJECT_PATH: {}", self.project_path.display());
             eprintln!("    OUTPUT_PATH: {}", output_path.display());
+            eprintln!("    FINDING_FORMAT:");
+            eprintln!("    {}", FINDING_SCHEMA.replace('\n', "\n    "));
             eprintln!("    \"\"\"");
             eprintln!("    toolsets=['file', 'search_files', 'terminal']");
             eprintln!(")");
@@ -69,5 +82,20 @@ impl Pipeline {
             review_dir.display()
         ));
         Ok(review_dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FINDING_SCHEMA;
+
+    #[test]
+    fn finding_schema_contains_parseable_anchor() {
+        assert!(FINDING_SCHEMA.contains("### [CRITICAL]"));
+        assert!(FINDING_SCHEMA.contains("### [IMPORTANT]"));
+        assert!(FINDING_SCHEMA.contains("### [MINOR]"));
+        assert!(FINDING_SCHEMA.contains("File: "));
+        assert!(FINDING_SCHEMA.contains("Line: "));
+        assert!(FINDING_SCHEMA.contains("No preamble, no JSON, no tables"));
     }
 }
