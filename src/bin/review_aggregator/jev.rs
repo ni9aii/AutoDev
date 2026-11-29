@@ -6,8 +6,16 @@
 //! error, low confidence, unknown answer) keeps the heuristic verdict and
 //! marks the finding `HeuristicFallback`. Jev never breaks a run.
 
-use super::findings::{Classification, ClassificationSource, Finding};
-use autodev_jev::{classify_with, client_from_env, FindingInput, Verdict};
+use super::findings::{
+    dedup_near_findings_with, near_duplicate_candidates, Classification, ClassificationSource,
+    Finding,
+};
+#[cfg(test)]
+use autodev_jev::client_from_env;
+use autodev_jev::{
+    classify_with, compare_pairs_with, AskJev, DuplicateVerdict, FindingInput, PairInput, Verdict,
+};
+use std::collections::HashMap;
 
 impl From<Classification> for Verdict {
     fn from(c: Classification) -> Self {
@@ -27,28 +35,62 @@ impl From<Verdict> for Classification {
     }
 }
 
-/// Re-classify `findings` with Jev in place. Returns the number of
-/// findings whose verdict CHANGED relative to the heuristic (informational
-/// only; the run proceeds identically when it is 0).
-pub(crate) fn reclassify_with_jev(findings: &mut [Finding]) -> anyhow::Result<usize> {
-    if findings.is_empty() {
-        return Ok(0);
+fn to_input(finding: &Finding) -> FindingInput {
+    FindingInput {
+        severity: finding.severity.clone(),
+        title: finding.title.clone(),
+        description: finding.description.clone(),
+        file: finding.file.clone(),
+        heuristic_hint: finding.classification.into(),
     }
-    let client = client_from_env()
-        .map_err(|e| anyhow::anyhow!("Jev unavailable ({e}) — skipping --jev pass"))?;
+}
 
-    let inputs: Vec<FindingInput> = findings
+/// Ask Jev about deterministic near-duplicate candidates and drop the
+/// findings it confidently marks as the same defect. First occurrence wins;
+/// every rejection path keeps both findings. Returns the survivors and the
+/// number removed.
+pub(crate) fn dedup_near_with(
+    client: &dyn AskJev,
+    findings: Vec<Finding>,
+) -> (Vec<Finding>, usize) {
+    let candidates = near_duplicate_candidates(&findings);
+    if candidates.is_empty() {
+        return (findings, 0);
+    }
+
+    let pairs: Vec<PairInput> = candidates
         .iter()
-        .map(|f| FindingInput {
-            severity: f.severity.clone(),
-            title: f.title.clone(),
-            description: f.description.clone(),
-            file: f.file.clone(),
-            heuristic_hint: f.classification.into(),
+        .map(|&(i, j)| PairInput {
+            first: to_input(&findings[i]),
+            second: to_input(&findings[j]),
         })
         .collect();
+    let verdicts = compare_pairs_with(client, &pairs);
+    let duplicates: HashMap<(usize, usize), bool> = candidates
+        .into_iter()
+        .zip(verdicts)
+        .map(|(positions, verdict)| (positions, verdict == DuplicateVerdict::Duplicate))
+        .collect();
 
-    let results = classify_with(client.as_ref(), &inputs);
+    let before = findings.len();
+    let kept = dedup_near_findings_with(findings, |i, j| {
+        duplicates.get(&(i, j)).copied().unwrap_or(false)
+    });
+    let removed = before - kept.len();
+    (kept, removed)
+}
+
+/// Re-classify `findings` with an injected Jev client. Returns the number of
+/// findings whose verdict CHANGED relative to the heuristic (informational
+/// only; the run proceeds identically when it is 0).
+pub(crate) fn reclassify_with(client: &dyn AskJev, findings: &mut [Finding]) -> usize {
+    if findings.is_empty() {
+        return 0;
+    }
+
+    let inputs: Vec<FindingInput> = findings.iter().map(to_input).collect();
+
+    let results = classify_with(client, &inputs);
     // classify_with returns exactly one Classification per input, in order.
     debug_assert_eq!(results.len(), findings.len());
 
@@ -68,7 +110,19 @@ pub(crate) fn reclassify_with_jev(findings: &mut [Finding]) -> anyhow::Result<us
             autodev_jev::ClassificationSource::Heuristic => ClassificationSource::Heuristic,
         };
     }
-    Ok(changed)
+    changed
+}
+
+/// Test-only wrapper that builds a client from the environment. Production
+/// uses [`reclassify_with`] with the client created once in `main.rs`.
+#[cfg(test)]
+pub(crate) fn reclassify_with_jev(findings: &mut [Finding]) -> anyhow::Result<usize> {
+    if findings.is_empty() {
+        return Ok(0);
+    }
+    let client = client_from_env()
+        .map_err(|e| anyhow::anyhow!("Jev unavailable ({e}) — skipping --jev pass"))?;
+    Ok(reclassify_with(client.as_ref(), findings))
 }
 
 #[cfg(test)]

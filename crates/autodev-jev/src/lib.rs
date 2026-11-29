@@ -9,7 +9,7 @@
 //! Jev must never break a pipeline run.
 
 use kunobi_jev::blocking::Client;
-use kunobi_jev::{choice, Questions, SystemOneRequest};
+use kunobi_jev::{choice, Answer, Questions, SystemOneRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -65,6 +65,23 @@ pub struct Classification {
 pub const CONFIDENCE_GATE: f64 = 0.6;
 
 const CHOICE_ID: &str = "triage";
+const DUP_ID: &str = "dedup";
+
+/// Two findings offered to Jev as a candidate duplicate pair. Reuses
+/// [`FindingInput`] so both findings are quoted verbatim in the question.
+#[derive(Debug, Clone, Serialize)]
+pub struct PairInput {
+    pub first: FindingInput,
+    pub second: FindingInput,
+}
+
+/// Jev's answer about a candidate pair. Any rejection path maps to
+/// [`DuplicateVerdict::Distinct`] so both findings survive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateVerdict {
+    Duplicate,
+    Distinct,
+}
 
 /// Any `SystemOne` implementation: the real blocking client in production,
 /// `FakeSystemOne` in tests. Erased so [`classify_with`] has one shape.
@@ -217,6 +234,84 @@ fn ask_batch(
     Ok(out)
 }
 
+fn describe_pair_input(input: &FindingInput, label: &str) -> String {
+    let file_part = input
+        .file
+        .as_deref()
+        .map(|f| format!(" File: {f}."))
+        .unwrap_or_default();
+    format!(
+        "{label}: [{}] {}.{} Description: {}",
+        input.severity,
+        input.title,
+        file_part,
+        truncate_desc(&input.description, 300)
+    )
+}
+
+fn ask_pairs(client: &dyn AskJev, pairs: &[PairInput]) -> Result<Vec<DuplicateVerdict>, String> {
+    let state = kunobi_jev::Entry::from_serialize(&pairs)
+        .map_err(|e| format!("could not serialize pairs: {e}"))?;
+
+    // ONE request for all candidate pairs. Each question is self-contained:
+    // both findings are quoted in the text, never referenced by position —
+    // positional questions misalign answers in multi-question batches.
+    let mut questions = Questions::new();
+    for (i, pair) in pairs.iter().enumerate() {
+        let question = choice(
+            format!(
+                "Two code-review findings are shown below. Are they the SAME underlying defect? \
+                 Answer duplicate only if both describe the same defect in the same place. \
+                 Answer distinct if they are different problems, even when they touch the same file. \
+                 {}\n{}\nChoose duplicate or distinct.",
+                describe_pair_input(&pair.first, "Finding A"),
+                describe_pair_input(&pair.second, "Finding B")
+            ),
+            [
+                ("duplicate", "same underlying defect, same place"),
+                ("distinct", "different problems"),
+            ],
+        );
+        questions.add(format!("{DUP_ID}_{i}"), question);
+    }
+
+    let result = client.ask(SystemOneRequest::new(state, questions))?;
+    Ok(pairs
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            match result.answers.get(&format!("{DUP_ID}_{i}")) {
+                Some(Answer::Choice(c)) => {
+                    if c.choice == "duplicate" && c.confidence >= CONFIDENCE_GATE {
+                        DuplicateVerdict::Duplicate
+                    } else {
+                        DuplicateVerdict::Distinct
+                    }
+                }
+                // Missing answer or wrong answer type: keep both findings.
+                _ => DuplicateVerdict::Distinct,
+            }
+        })
+        .collect())
+}
+
+/// Ask Jev whether each candidate pair is the same finding. Every failure
+/// mode (transport error, low confidence, unknown answer) fails open to
+/// [`DuplicateVerdict::Distinct`], so no finding can be lost because Jev is
+/// unavailable. One batched request regardless of pair count.
+pub fn compare_pairs_with(client: &dyn AskJev, pairs: &[PairInput]) -> Vec<DuplicateVerdict> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    match ask_pairs(client, pairs) {
+        Ok(verdicts) => verdicts,
+        Err(e) => {
+            eprintln!("autodev-jev: pair request failed ({e}); keeping both findings");
+            vec![DuplicateVerdict::Distinct; pairs.len()]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +446,96 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert_eq!(out[1].verdict, Verdict::Defer);
         assert_eq!(out[2].verdict, Verdict::DoNow);
+    }
+
+    fn pair_for(title_a: &str, title_b: &str) -> PairInput {
+        let mut first = finding(title_a, Verdict::DoNow);
+        let mut second = finding(title_b, Verdict::DoNow);
+        first.description = "SQL injection via unsanitized query".into();
+        second.description = "Untrusted input reaches SQL query".into();
+        PairInput { first, second }
+    }
+
+    #[test]
+    fn confident_duplicate_is_detected() {
+        let fake = scripted(vec![("dedup_0".into(), "duplicate".into(), 0.9)]);
+        let pairs = vec![pair_for("SQL injection", "Unsanitized SQL query")];
+        assert_eq!(
+            compare_pairs_with(&fake, &pairs),
+            vec![DuplicateVerdict::Duplicate]
+        );
+    }
+
+    #[test]
+    fn low_confidence_keeps_both() {
+        let fake = scripted(vec![("dedup_0".into(), "duplicate".into(), 0.4)]);
+        let pairs = vec![pair_for("SQL injection", "Unsanitized SQL query")];
+        assert_eq!(
+            compare_pairs_with(&fake, &pairs),
+            vec![DuplicateVerdict::Distinct]
+        );
+    }
+
+    #[test]
+    fn unknown_answer_keeps_both() {
+        use kunobi_jev::Answer;
+        let base = FakeSystemOne::new().answer(
+            "dedup_0",
+            Answer::Unknown(serde_json::json!({"type": "mystery"})),
+        );
+        let fake = FakeAsk { inner: base };
+        let pairs = vec![pair_for("SQL injection", "Unsanitized SQL query")];
+        assert_eq!(
+            compare_pairs_with(&fake, &pairs),
+            vec![DuplicateVerdict::Distinct]
+        );
+    }
+
+    #[test]
+    fn request_error_keeps_all_pairs() {
+        struct Broken;
+        impl AskJev for Broken {
+            fn ask(
+                &self,
+                _request: SystemOneRequest,
+            ) -> Result<kunobi_jev::SystemOneResult, String> {
+                Err("connection refused".into())
+            }
+        }
+        let pairs = vec![pair_for("a", "b"), pair_for("c", "d")];
+        assert_eq!(
+            compare_pairs_with(&Broken, &pairs),
+            vec![DuplicateVerdict::Distinct, DuplicateVerdict::Distinct]
+        );
+    }
+
+    #[test]
+    fn empty_pairs_send_no_request() {
+        let fake = scripted(vec![]);
+        assert!(compare_pairs_with(&fake, &[]).is_empty());
+        assert!(fake.inner.requests().is_empty());
+    }
+
+    #[test]
+    fn pair_questions_are_self_contained_in_one_request() {
+        let fake = scripted(vec![
+            ("dedup_0".into(), "duplicate".into(), 0.9),
+            ("dedup_1".into(), "distinct".into(), 0.9),
+        ]);
+        let pairs = vec![
+            pair_for("alpha defect", "beta defect"),
+            pair_for("gamma defect", "delta defect"),
+        ];
+        let verdicts = compare_pairs_with(&fake, &pairs);
+        assert_eq!(
+            verdicts,
+            vec![DuplicateVerdict::Duplicate, DuplicateVerdict::Distinct]
+        );
+        let requests = fake.inner.requests();
+        assert_eq!(requests.len(), 1);
+        let body = serde_json::to_string(&requests[0]).unwrap_or_default();
+        assert!(body.contains("alpha defect"));
+        assert!(body.contains("delta defect"));
     }
 
     // Keep Mutex import used if the fake wrapper grows shared state.

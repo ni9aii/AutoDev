@@ -170,16 +170,27 @@ fn main() -> Result<()> {
     // identical to a heuristic-only run.
     let mut jev_ran = false;
     if args.jev {
-        match jev::reclassify_with_jev(&mut all_findings) {
-            Ok(changed) => {
+        match autodev_jev::client_from_env() {
+            Ok(client) => {
                 jev_ran = true;
+                // Near-duplicate removal runs before classification so the
+                // surviving findings are the only ones charged in the batch.
+                let (survivors, near_removed) = jev::dedup_near_with(client.as_ref(), all_findings);
+                all_findings = survivors;
+                if near_removed > 0 {
+                    log::log(&format!(
+                        "Jev removed {near_removed} near-duplicate finding(s)"
+                    ));
+                }
+                let changed = jev::reclassify_with(client.as_ref(), &mut all_findings);
                 log::log(&format!(
-                    "Jev reclassified {} finding(s) vs heuristic",
-                    changed
+                    "Jev reclassified {changed} finding(s) vs heuristic"
                 ));
             }
             Err(e) => {
-                log::warn(&format!("{e}; using heuristic classifications"));
+                log::warn(&format!(
+                    "Jev unavailable ({e}); using heuristic classifications"
+                ));
             }
         }
     }

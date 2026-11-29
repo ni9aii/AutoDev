@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/// Bounds on how many pairs are ever sent to Jev (one batched request).
+const MAX_NEAR_PAIRS: usize = 24;
+const MAX_PAIRS_PER_FINDING: usize = 3;
+const MIN_TOKEN_LEN: usize = 4;
+const MIN_SHARED_TOKENS: usize = 2;
+
 /// Triage decision for a finding (Task 5: typed, was a free-form String).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Classification {
@@ -81,6 +87,77 @@ pub(crate) fn dedup_findings(findings: Vec<Finding>) -> Vec<Finding> {
         .collect()
 }
 
+fn normalized_file(finding: &Finding) -> Option<String> {
+    finding
+        .file
+        .as_ref()
+        .map(|p| p.trim().trim_start_matches("./").to_lowercase())
+}
+
+fn title_tokens(title: &str) -> HashSet<String> {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= MIN_TOKEN_LEN)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Cheap deterministic prefilter for pairs worth asking Jev about: the same
+/// normalized file, or at least two shared title tokens. Bounded so a single
+/// review batch cannot turn into an unbounded number of model questions.
+pub(crate) fn near_duplicate_candidates(findings: &[Finding]) -> Vec<(usize, usize)> {
+    let files: Vec<Option<String>> = findings.iter().map(normalized_file).collect();
+    let tokens: Vec<HashSet<String>> = findings.iter().map(|f| title_tokens(&f.title)).collect();
+    let mut asked = vec![0usize; findings.len()];
+    let mut pairs = Vec::new();
+
+    for j in 0..findings.len() {
+        for i in 0..j {
+            if pairs.len() >= MAX_NEAR_PAIRS
+                || asked[i] >= MAX_PAIRS_PER_FINDING
+                || asked[j] >= MAX_PAIRS_PER_FINDING
+            {
+                return pairs;
+            }
+            let same_file = matches!((&files[i], &files[j]), (Some(a), Some(b)) if a == b);
+            let shared_tokens = tokens[i].intersection(&tokens[j]).count();
+            if !same_file && shared_tokens < MIN_SHARED_TOKENS {
+                continue;
+            }
+            pairs.push((i, j));
+            asked[i] += 1;
+            asked[j] += 1;
+        }
+    }
+    pairs
+}
+
+/// Remove near-duplicate findings using verdicts supplied by the caller
+/// (indexed by original positions). Survivors are chosen first-wins: the
+/// earliest finding keeps its role, severity, file, line and heuristic
+/// verdict, exactly like exact deduplication.
+pub(crate) fn dedup_near_findings_with(
+    findings: Vec<Finding>,
+    is_duplicate: impl Fn(usize, usize) -> bool,
+) -> Vec<Finding> {
+    let duplicates: HashSet<(usize, usize)> = near_duplicate_candidates(&findings)
+        .into_iter()
+        .filter(|&(i, j)| is_duplicate(i, j))
+        .collect();
+
+    let mut kept_indices: Vec<usize> = Vec::with_capacity(findings.len());
+    let mut kept: Vec<Finding> = Vec::with_capacity(findings.len());
+    for (j, finding) in findings.into_iter().enumerate() {
+        if kept_indices.iter().any(|&i| duplicates.contains(&(i, j))) {
+            continue;
+        }
+        kept_indices.push(j);
+        kept.push(finding);
+    }
+    kept
+}
+
 pub(crate) fn prioritize_findings(findings: &[Finding]) -> Vec<Finding> {
     use auto_dev_pipeline::severity::Severity;
     // Rank by typed severity (Critical=0, Important=1, Minor=2); unknown sorts last.
@@ -142,6 +219,92 @@ mod tests {
         ];
         let deduped = dedup_findings(findings);
         assert_eq!(deduped.len(), 1);
+    }
+
+    #[test]
+    fn test_near_duplicate_candidates_prefilters_by_file_or_title() {
+        let findings = vec![
+            finding(
+                "code",
+                "CRITICAL",
+                "SQL injection in login query",
+                Some("src/db.rs"),
+            ),
+            finding(
+                "security",
+                "IMPORTANT",
+                "Unsanitized input reaches SQL query",
+                Some("src/db.rs"),
+            ),
+            finding(
+                "devops",
+                "MINOR",
+                "Missing HTTP header",
+                Some("src/http.rs"),
+            ),
+        ];
+        assert_eq!(near_duplicate_candidates(&findings), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn test_near_dedup_keeps_first_occurrence_when_duplicate() {
+        let findings = vec![
+            finding("code", "CRITICAL", "SQL injection query", Some("src/db.rs")),
+            finding(
+                "security",
+                "IMPORTANT",
+                "Unsanitized input in SQL query",
+                Some("src/db.rs"),
+            ),
+            finding(
+                "devops",
+                "MINOR",
+                "Missing HTTP header",
+                Some("src/http.rs"),
+            ),
+        ];
+        let kept = dedup_near_findings_with(findings, |_, _| true);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].role, "code");
+        assert_eq!(kept[0].severity, "CRITICAL");
+        assert_eq!(kept[1].role, "devops");
+    }
+
+    #[test]
+    fn test_near_dedup_keeps_both_when_distinct() {
+        let findings = vec![
+            finding("code", "CRITICAL", "SQL injection query", Some("src/db.rs")),
+            finding(
+                "security",
+                "IMPORTANT",
+                "Unsanitized input in SQL query",
+                Some("src/db.rs"),
+            ),
+        ];
+        let kept = dedup_near_findings_with(findings, |_, _| false);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn test_near_dedup_chain_keeps_only_first() {
+        let findings = vec![
+            finding("code", "CRITICAL", "SQL injection query", Some("src/db.rs")),
+            finding(
+                "security",
+                "IMPORTANT",
+                "Unsanitized input in SQL query",
+                Some("src/db.rs"),
+            ),
+            finding(
+                "devops",
+                "MINOR",
+                "Query does not escape input",
+                Some("src/db.rs"),
+            ),
+        ];
+        let kept = dedup_near_findings_with(findings, |_, _| true);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].role, "code");
     }
 
     #[test]

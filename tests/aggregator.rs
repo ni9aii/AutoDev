@@ -347,3 +347,84 @@ fn integration_review_aggregator_carries_over_deferred_items() {
         "missing --carry-over-from file must not fail"
     );
 }
+
+const REVIEW_PARAPHRASE_A: &str = r#"### [CRITICAL] SQL injection in login query
+File: `src/db.rs`
+Description: User input is concatenated into the SQL query without parameters.
+
+"#;
+
+const REVIEW_PARAPHRASE_B: &str = r#"### [CRITICAL] Unsanitized input in SQL query
+File: `src/db.rs`
+Description: Login handler passes raw user input to the database query.
+
+"#;
+
+fn run_paraphrase_fixture(name: &str, extra_args: &[&str]) -> (String, String) {
+    let td = TempDir::new(name);
+    let project = "neardup";
+    let timestamp = "20260104_000000";
+    let reviews_dir = td.path.join(project).join("reviews").join(timestamp);
+    fs::create_dir_all(&reviews_dir).unwrap();
+    fs::write(reviews_dir.join("code-review.md"), REVIEW_PARAPHRASE_A).unwrap();
+    fs::write(reviews_dir.join("security-review.md"), REVIEW_PARAPHRASE_B).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_review-aggregator"));
+    command.args([
+        "--dev-notes",
+        "--dev-notes-root",
+        td.path.to_str().unwrap(),
+        "--project",
+        project,
+    ]);
+    command.args(extra_args);
+    command.env_remove("TYPESAFE_API_KEY");
+    command.env_remove("OPENROUTER_API_KEY");
+    let out = command.output().expect("spawn review-aggregator");
+    assert!(
+        out.status.success(),
+        "aggregator failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan_path = td
+        .path
+        .join(project)
+        .join("plans")
+        .join(format!("{timestamp}-plan.md"));
+    let plan = fs::read_to_string(plan_path).expect("plan not written");
+    (plan, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Near-duplicate dedup is strictly gated on --jev: without the flag the
+/// output stays identical to the heuristic-only run.
+#[test]
+fn integration_near_duplicate_requires_jev_flag() {
+    let (plan, stderr) = run_paraphrase_fixture("aggregator-near-dup-off", &[]);
+    assert!(plan.contains("SQL injection in login query"));
+    assert!(plan.contains("Unsanitized input in SQL query"));
+    let done = stderr
+        .lines()
+        .find(|l| l.contains("DONE"))
+        .expect("DONE anchor");
+    assert!(
+        done.contains("findings=2"),
+        "no-flag run must keep both findings: {done}"
+    );
+}
+
+/// With --jev but no API key, Jev degrades to the heuristic path and both
+/// findings survive — the run never fails because of a missing key.
+#[test]
+fn integration_near_duplicate_without_key_keeps_both() {
+    let (plan, stderr) = run_paraphrase_fixture("aggregator-near-dup-nokey", &["--jev"]);
+    assert!(plan.contains("SQL injection in login query"));
+    assert!(plan.contains("Unsanitized input in SQL query"));
+    let done = stderr
+        .lines()
+        .find(|l| l.contains("DONE"))
+        .expect("DONE anchor");
+    assert!(
+        done.contains("findings=2"),
+        "missing-key run must keep both findings: {done}"
+    );
+}
