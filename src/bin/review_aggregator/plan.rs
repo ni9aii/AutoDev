@@ -33,11 +33,64 @@ fn finding_to_item(f: &Finding) -> PlanItem {
     }
 }
 
+/// Stable identity for a plan item: normalized severity + title + file.
+/// Mirrors the finding-level dedup key so an item carried from a previous plan
+/// and the same finding re-reported this run collapse to one entry.
+fn item_identity(item: &PlanItem) -> String {
+    fn norm(value: &str) -> String {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    format!(
+        "{}|{}|{}",
+        norm(&item.severity),
+        norm(&item.title),
+        item.file.as_deref().map(norm).unwrap_or_default()
+    )
+}
+
+/// Merge a duplicate variant into the first-seen item. Content and position
+/// stay with the first occurrence; only the attempt count and provenance are
+/// raised so a carried item is never downgraded to a fresh one (and the
+/// ⚠️ WONTFIX candidate at attempt >= 3 survives merging).
+fn merge_variant(into: &mut PlanItem, other: &PlanItem) {
+    into.attempt = into.attempt.max(other.attempt);
+    if into.carried_from.is_none() {
+        into.carried_from = other.carried_from.clone();
+    }
+    if into.classification_source.is_none() {
+        into.classification_source = other.classification_source.clone();
+    }
+}
+
+/// Collapse items that share an identity, preserving first-seen order and
+/// merging attempt/provenance from later variants.
+fn dedup_items(items: Vec<PlanItem>) -> Vec<PlanItem> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut deduped: Vec<PlanItem> = Vec::with_capacity(items.len());
+    for item in items {
+        let key = item_identity(&item);
+        if let Some(&index) = seen.get(&key) {
+            if let Some(existing) = deduped.get_mut(index) {
+                merge_variant(existing, &item);
+            }
+        } else {
+            seen.insert(key, deduped.len());
+            deduped.push(item);
+        }
+    }
+    deduped
+}
+
 /// Parse the "## 🟡 Defer to Next Phase" section of a previous plan into items.
 /// Items that already carry a provenance marker keep their original origin
 /// timestamp and incremented attempt; fresh items get attempt = 1 with
-/// `now_ts` as their origin. Returns an empty vec when there is no defer
-/// section.
+/// `now_ts` as their origin. Duplicate variants of the same finding collapse
+/// to the earliest occurrence, keeping the highest attempt. Returns an empty
+/// vec when there is no defer section.
 pub(crate) fn parse_carry_over(prev_plan: &str, now_ts: &str) -> Vec<PlanItem> {
     let section = markdown::extract_section(prev_plan, "Defer to Next Phase");
     if section.is_empty() {
@@ -57,7 +110,7 @@ pub(crate) fn parse_carry_over(prev_plan: &str, now_ts: &str) -> Vec<PlanItem> {
         }
         items.push(item);
     }
-    items
+    dedup_items(items)
 }
 
 /// Read and parse the previous plan at `path` for carry-over. Any problem
@@ -178,57 +231,63 @@ pub(crate) fn generate_plan_with_provenance(
         }
     }
 
-    // Carried-over items from a previous plan (optional)
-    let carried = carry_over_from.and_then(|p| {
-        let items = read_carry_over(p, &now.to_string());
-        (!items.is_empty()).then_some(items)
-    });
-
-    // Defer section
+    // Carried-over items from a previous plan (optional) followed by this
+    // run's fresh defer findings. Both slices are collapsed by content
+    // identity: carried variants merge into the earliest occurrence, and a
+    // fresh defer item that matches a carried one is folded in instead of
+    // appended. Without this, an unchanged finding accumulated one copy per
+    // cycle (1 → 2 → 3 → 4) and stale copies bypassed the WONTFIX decision.
     let defer: Vec<_> = prioritized
         .iter()
         .filter(|f| f.classification == Classification::Defer)
         .collect();
-    let has_carried = carried.as_ref().is_some_and(|c| !c.is_empty());
-    if !defer.is_empty() || has_carried {
+    let mut defer_items: Vec<PlanItem> = carry_over_from
+        .map(|p| read_carry_over(p, &now.to_string()))
+        .unwrap_or_default();
+    defer_items.extend(defer.iter().map(|f| finding_to_item(f)));
+    let defer_items = dedup_items(defer_items);
+
+    let carried_count = defer_items
+        .iter()
+        .filter(|item| item.carried_from.is_some())
+        .count();
+    if !defer_items.is_empty() {
         lines.push("## 🟡 Defer to Next Phase".to_string());
         lines.push(String::new());
 
         // Carried items go first, under a small provenance header.
-        if let Some(items) = &carried {
-            if !items.is_empty() {
-                let latest = items
-                    .iter()
-                    .filter_map(|i| i.carried_from.clone())
-                    .max()
-                    .unwrap_or_default();
-                auto_dev_pipeline::log::log(&format!(
-                    "Carrying over {} deferred item(s) from previous plan {}",
-                    items.len(),
-                    latest
-                ));
-                lines.push(format!(
-                    "> Carried over from {} ({} items)",
-                    latest,
-                    items.len()
-                ));
-                lines.push(String::new());
-                for (i, item) in items.iter().enumerate() {
-                    render_carried_item(&mut lines, i + 1, item);
-                }
-            }
+        if carried_count > 0 {
+            let latest = defer_items
+                .iter()
+                .filter_map(|item| item.carried_from.clone())
+                .max()
+                .unwrap_or_default();
+            auto_dev_pipeline::log::log(&format!(
+                "Carrying over {} deferred item(s) from previous plan {}",
+                carried_count, latest
+            ));
+            lines.push(format!(
+                "> Carried over from {} ({} items)",
+                latest, carried_count
+            ));
+            lines.push(String::new());
         }
 
-        for (i, finding) in defer.iter().enumerate() {
-            plan::render_item(
-                &mut lines,
-                i + 1,
-                "Deferred",
-                &finding_to_item(finding),
-                false,
-            );
-            if with_provenance {
-                render_classified_by(&mut lines, finding.source);
+        let mut carried_index = 0;
+        let mut fresh_index = 0;
+        for item in &defer_items {
+            if item.carried_from.is_some() {
+                carried_index += 1;
+                render_carried_item(&mut lines, carried_index, item);
+            } else {
+                fresh_index += 1;
+                plan::render_item(&mut lines, fresh_index, "Deferred", item, false);
+                if with_provenance {
+                    render_classified_by_label(
+                        &mut lines,
+                        item.classification_source.as_deref().unwrap_or("heuristic"),
+                    );
+                }
             }
         }
     }
@@ -243,9 +302,11 @@ pub(crate) fn generate_plan_with_provenance(
     //
     // SINGLE-WRITER INVARIANT: this function is the only code that writes
     // `<ts>-plan.md` and `<ts>-plan.json`, always together, with items in the
-    // order [Do Now..., carried..., fresh Defer...]. Each item carries an
-    // explicit `do_now` flag because position alone cannot recover the Do Now
-    // slice — when no items are carried, fresh Defer items are also
+    // order [Do Now..., carried..., fresh Defer...]. Carried and fresh Defer
+    // items are deduplicated by content identity before rendering, so the
+    // sidecar and the markdown always contain the same entries. Each item
+    // carries an explicit `do_now` flag because position alone cannot recover
+    // the Do Now slice — when no items are carried, fresh Defer items are also
     // non-carried and indistinguishable by ordering. Consumers (execute phase
     // divergence check) must select items by `do_now == true`, never by
     // "all non-carried items".
@@ -253,10 +314,7 @@ pub(crate) fn generate_plan_with_provenance(
         generated: now.to_string(),
         items: {
             let mut items: Vec<PlanItem> = do_now.iter().map(|f| finding_to_item(f)).collect();
-            if let Some(carried_items) = &carried {
-                items.extend(carried_items.iter().cloned());
-            }
-            items.extend(defer.iter().map(|f| finding_to_item(f)));
+            items.extend(defer_items.iter().cloned());
             items
         },
     };
@@ -280,9 +338,18 @@ fn render_classified_by(lines: &mut Vec<String>, source: ClassificationSource) {
     let label = match source {
         ClassificationSource::Heuristic => "heuristic",
         ClassificationSource::Jev => "jev",
-        ClassificationSource::HeuristicFallback => {
-            "heuristic_fallback (Jev rejected, heuristic kept)"
-        }
+        ClassificationSource::HeuristicFallback => "heuristic_fallback",
+    };
+    render_classified_by_label(lines, label);
+}
+
+/// Render the provenance line from a serialized classification label. Used for
+/// fresh defer items after dedup, where the typed source enum has already been
+/// folded into `PlanItem::classification_source`.
+fn render_classified_by_label(lines: &mut Vec<String>, label: &str) {
+    let label = match label {
+        "heuristic_fallback" => "heuristic_fallback (Jev rejected, heuristic kept)",
+        other => other,
     };
     lines.push(format!("**Classified by:** {label}"));
     lines.push(String::new());
@@ -366,6 +433,99 @@ Expose pipeline metrics.
             items[0].carried_from.as_deref(),
             Some("2026-01-01T09:00:00")
         );
+    }
+
+    #[test]
+    fn duplicate_carried_and_fresh_variants_collapse_to_one() {
+        // A previous plan that already contains the same finding twice: once
+        // carried (attempt 2) and once freshly deferred. Parsing must collapse
+        // them to the earliest occurrence while keeping the highest attempt,
+        // so the WONTFIX escalation is not lost.
+        let plan = "## 🟡 Defer to Next Phase\n\n\
+            ### Carried 1: Old issue\n\n**Source:** Code Reviewer\n\
+            **Severity:** MINOR\n**File:** `src/lib.rs`\n\n\
+            **Description:**\nSomething deferred.\n\n\
+            **Carried over:** from 2026-01-01T09:00:00, attempt 2\n\n\
+            ### Deferred 1: old   issue\n\n**Source:** Code Reviewer\n\
+            **Severity:** minor\n**File:** `SRC/LIB.RS`\n\n\
+            **Description:**\nSomething deferred.\n";
+        let items = parse_carry_over(plan, "2026-08-24T00:00:00");
+        assert_eq!(items.len(), 1, "duplicate identity must collapse");
+        assert_eq!(items[0].title, "Old issue");
+        // Carried 2 → 3 on re-carry; the fresh variant's attempt 1 must not
+        // downgrade it.
+        assert_eq!(items[0].attempt, 3);
+        assert_eq!(
+            items[0].carried_from.as_deref(),
+            Some("2026-01-01T09:00:00")
+        );
+    }
+
+    #[test]
+    fn repeated_cycles_keep_one_entry_and_increment_attempt() {
+        let dir = std::env::temp_dir().join(format!("autodev-carry-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let findings = vec![Finding {
+            role: "architecture".into(),
+            severity: "MINOR".into(),
+            title: "Refactor module layout".into(),
+            description: "cross-module redesign".into(),
+            file: Some("src/lib.rs".into()),
+            line: Some(7),
+            classification: Classification::Defer,
+            source: ClassificationSource::Heuristic,
+        }];
+
+        let mut previous: Option<std::path::PathBuf> = None;
+        for cycle in 0..4u32 {
+            let out = dir.join(format!("plan{}.md", cycle + 1));
+            generate_plan_with_provenance(&findings, &out, previous.as_deref(), false).unwrap();
+            let text = std::fs::read_to_string(&out).unwrap();
+
+            // Exactly one entry per identity, no matter how many cycles ran.
+            assert_eq!(
+                text.matches("Refactor module layout").count(),
+                1,
+                "cycle {} duplicated the finding",
+                cycle + 1
+            );
+            if cycle == 0 {
+                assert!(text.contains("### Deferred 1: Refactor module layout"));
+                assert!(!text.contains("### Carried"));
+            } else {
+                assert!(text.contains("### Carried 1: Refactor module layout"));
+                assert!(
+                    !text.contains("### Deferred 1:"),
+                    "cycle {} re-added the carried finding as fresh",
+                    cycle + 1
+                );
+                // Attempts run 1, 2, 3 on successive carry cycles.
+                assert!(
+                    text.contains(&format!(", attempt {}", cycle)),
+                    "cycle {} expected attempt {}",
+                    cycle + 1,
+                    cycle
+                );
+            }
+            if cycle >= WONTFIX_ATTEMPT_THRESHOLD {
+                assert!(
+                    text.contains("WONTFIX candidate"),
+                    "cycle {} lost the WONTFIX marker",
+                    cycle + 1
+                );
+            }
+
+            // The JSON sidecar mirrors the markdown: one item, no duplicates.
+            let sidecar = std::fs::read_to_string(out.with_extension("json")).unwrap();
+            let doc: auto_dev_pipeline::plan::Plan = serde_json::from_str(&sidecar).unwrap();
+            assert_eq!(doc.items.len(), 1, "cycle {} sidecar drifted", cycle + 1);
+
+            previous = Some(out);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

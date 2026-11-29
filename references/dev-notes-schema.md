@@ -92,7 +92,12 @@ body.
 - `## 🔴 Do Now (Quick Wins)` — each finding as `### Fix N: <title>` with
   `**Source:**`, `**Severity:**`, `**File:**`, `**Description:**`, and
   `**Action:**`.
-- `## 🟡 Defer to Next Phase` — same shape for deferred findings.
+- `## 🟡 Defer to Next Phase` — same shape for deferred findings. Carried
+  items use `### Carried N:` headings plus a `**Carried over:** from <ts>,
+  attempt N` marker. Items are deduplicated by normalized
+  severity+title+file: a carried item and a freshly re-reported copy of the
+  same finding collapse to one entry (earliest provenance, highest attempt),
+  so repeated cycles never accumulate duplicate entries.
 
 The plan's `## 🔴 Do Now (Quick Wins)` section is what the execute
 phase consumes.

@@ -22,7 +22,10 @@ jobs:
     timeout-minutes: 15
     env:
       TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY || secrets.OPENROUTER_API_KEY }}
-      JEV_BASE_URL: ${{ secrets.TYPESAFE_API_KEY && '' || 'https://openrouter.ai/api' }}
+      TYPESAFE_CONFIGURED: ${{ secrets.TYPESAFE_API_KEY != '' }}
+      # GitHub expressions treat '' as falsy: `A && '' || B` always returns B.
+      # Set the OpenRouter base URL ONLY when the key is the OpenRouter fallback.
+      JEV_BASE_URL: ${{ secrets.TYPESAFE_API_KEY == '' && 'https://openrouter.ai/api' || '' }}
     steps:
       - name: Skip when the key is not configured
         if: env.TYPESAFE_API_KEY == ''
@@ -35,6 +38,18 @@ jobs:
       - name: Install Rust toolchain
         if: env.TYPESAFE_API_KEY != ''
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Verify key/endpoint pairing
+        if: env.TYPESAFE_API_KEY != ''
+        run: |
+          if [ "$TYPESAFE_CONFIGURED" = "true" ] && [ -n "$JEV_BASE_URL" ]; then
+            echo "::error::Typesafe key must use the default endpoint (JEV_BASE_URL must be empty)"
+            exit 1
+          fi
+          if [ "$TYPESAFE_CONFIGURED" != "true" ] && [ "$JEV_BASE_URL" != "https://openrouter.ai/api" ]; then
+            echo "::error::OpenRouter fallback key requires JEV_BASE_URL=https://openrouter.ai/api"
+            exit 1
+          fi
 
       - name: Run review-aggregator --jev on a fixture review
         if: env.TYPESAFE_API_KEY != ''

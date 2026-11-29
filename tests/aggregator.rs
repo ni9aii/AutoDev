@@ -237,9 +237,11 @@ File: `src/parse.rs`
 Description: The parse module mixes tokenizing and AST construction.
 "#;
 
-/// Carry-over end-to-end: run 1 produces plan P1 with a defer item; run 2 with
-/// --carry-over-from P1 must embed that item in P2's defer section marked
-/// attempt 1, under a "Carried over from" provenance header.
+/// Carry-over end-to-end: run 1 produces plan P1 with a defer item. Carrying
+/// the same finding forward must keep exactly ONE entry per identity while its
+/// attempt counter rises (1 → 2 → 3, then WONTFIX). Regression: the aggregator
+/// used to append the entire previous Defer section next to the fresh defer
+/// slice, so one unchanged finding became 1 → 2 → 3 → 4 copies.
 #[test]
 fn integration_review_aggregator_carries_over_deferred_items() {
     let td = TempDir::new("aggregator-carryover");
@@ -275,60 +277,100 @@ fn integration_review_aggregator_carries_over_deferred_items() {
         "P1 missing deferred finding"
     );
 
-    // --- Run 2: a fresh reviews dir + --carry-over-from P1 ---
-    let ts2 = "20260102_000000";
-    let reviews2 = td.path.join(project).join("reviews").join(ts2);
-    fs::create_dir_all(&reviews2).unwrap();
-    fs::write(reviews2.join("code-review.md"), DEFER_REVIEW).unwrap();
+    // --- Runs 2..4: carry the previous plan forward, feeding the SAME
+    // finding each time. Each plan must contain exactly one entry; attempts
+    // rise 1, 2, 3 and the third carry flags the WONTFIX candidate. ---
+    let mut previous_path = p1_path.clone();
+    for (cycle, expected_attempt) in [(2u32, 1u32), (3, 2), (4, 3)] {
+        let ts = format!("2026010{}_000000", cycle);
+        let reviews = td.path.join(project).join("reviews").join(&ts);
+        fs::create_dir_all(&reviews).unwrap();
+        fs::write(reviews.join("code-review.md"), DEFER_REVIEW).unwrap();
 
-    let status = Command::new(env!("CARGO_BIN_EXE_review-aggregator"))
-        .args([
-            "--dev-notes",
-            "--dev-notes-root",
-            td.path.to_str().unwrap(),
-            "--project",
-            project,
-            "--carry-over-from",
-        ])
-        .arg(&p1_path)
-        .status()
-        .expect("spawn review-aggregator (run 2)");
-    assert!(status.success(), "run 2 exited non-zero");
+        let status = Command::new(env!("CARGO_BIN_EXE_review-aggregator"))
+            .args([
+                "--dev-notes",
+                "--dev-notes-root",
+                td.path.to_str().unwrap(),
+                "--project",
+                project,
+                "--carry-over-from",
+            ])
+            .arg(&previous_path)
+            .status()
+            .expect("spawn review-aggregator (carry cycle)");
+        assert!(status.success(), "run {} exited non-zero", cycle);
 
-    let p2_path = plans_dir.join(format!("{}-plan.md", ts2));
-    let p2 = fs::read_to_string(&p2_path).unwrap();
-    assert!(
-        p2.contains("> Carried over from "),
-        "P2 missing carried-over header"
-    );
-    assert!(
-        p2.contains("**Carried over:** from "),
-        "P2 carried item missing provenance marker"
-    );
-    assert!(
-        p2.contains(", attempt 1"),
-        "P2 carried item not marked attempt 1"
-    );
-    // Original title/severity/file info is preserved.
-    assert!(
-        p2.contains("Consider splitting the parser module"),
-        "carried item title lost"
-    );
-    assert!(p2.contains("**Severity:** MINOR"));
-    assert!(p2.contains("`src/parse.rs`"));
-    // Carried items come before freshly deferred ones.
-    let carried_pos = p2.find("### Carried 1:").expect("no carried heading");
-    let fresh_pos = p2.find("### Deferred 1:").expect("no fresh defer heading");
-    assert!(
-        carried_pos < fresh_pos,
-        "carried item not at top of defer section"
-    );
+        let path = plans_dir.join(format!("{}-plan.md", ts));
+        let plan = fs::read_to_string(&path).unwrap();
+
+        // The old assertion expected both `### Carried 1:` and
+        // `### Deferred 1:` for the same finding; that duplication was the
+        // bug. The corrected expectation is one entry, rendered as carried.
+        assert_eq!(
+            plan.matches("Consider splitting the parser module").count(),
+            1,
+            "run {} duplicated the carried finding",
+            cycle
+        );
+        assert!(
+            plan.contains("> Carried over from "),
+            "run {} missing carried-over header",
+            cycle
+        );
+        assert!(
+            plan.contains("**Carried over:** from "),
+            "run {} carried item missing provenance marker",
+            cycle
+        );
+        assert!(
+            plan.contains(&format!(", attempt {}", expected_attempt)),
+            "run {} carried item not marked attempt {}",
+            cycle,
+            expected_attempt
+        );
+        assert!(
+            plan.contains("### Carried 1: Consider splitting the parser module"),
+            "run {} missing the single carried heading",
+            cycle
+        );
+        assert!(
+            !plan.contains("### Deferred 1:"),
+            "run {} re-added the same finding as a fresh defer item",
+            cycle
+        );
+        // Original title/severity/file info is preserved.
+        assert!(plan.contains("**Severity:** MINOR"));
+        assert!(plan.contains("`src/parse.rs`"));
+        if expected_attempt >= 3 {
+            assert!(
+                plan.contains("WONTFIX candidate"),
+                "run {} lost the WONTFIX marker",
+                cycle
+            );
+        }
+
+        // Markdown and JSON sidecar agree on the item count.
+        let sidecar = fs::read_to_string(path.with_extension("json")).unwrap();
+        let doc: auto_dev_pipeline::plan::Plan = serde_json::from_str(&sidecar).unwrap();
+        let markdown_items = plan.matches("### Carried ").count()
+            + plan.matches("### Deferred ").count()
+            + plan.matches("### Fix ").count();
+        assert_eq!(
+            doc.items.len(),
+            markdown_items,
+            "run {} sidecar/markdown item counts diverged",
+            cycle
+        );
+
+        previous_path = path;
+    }
 
     // --- Missing carry-over file: warning, not failure ---
-    let ts3 = "20260103_000000";
-    let reviews3 = td.path.join(project).join("reviews").join(ts3);
-    fs::create_dir_all(&reviews3).unwrap();
-    fs::write(reviews3.join("code-review.md"), DEFER_REVIEW).unwrap();
+    let ts5 = "20260105_000000";
+    let reviews5 = td.path.join(project).join("reviews").join(ts5);
+    fs::create_dir_all(&reviews5).unwrap();
+    fs::write(reviews5.join("code-review.md"), DEFER_REVIEW).unwrap();
 
     let status = Command::new(env!("CARGO_BIN_EXE_review-aggregator"))
         .args([
@@ -341,10 +383,19 @@ fn integration_review_aggregator_carries_over_deferred_items() {
             "/nonexistent/plan.md",
         ])
         .status()
-        .expect("spawn review-aggregator (run 3)");
+        .expect("spawn review-aggregator (missing carry-over file)");
     assert!(
         status.success(),
         "missing --carry-over-from file must not fail"
+    );
+    let p5 = fs::read_to_string(plans_dir.join(format!("{}-plan.md", ts5))).unwrap();
+    assert!(
+        p5.contains("### Deferred 1: Consider splitting the parser module"),
+        "missing carry-over file must still emit the fresh defer item"
+    );
+    assert!(
+        !p5.contains("> Carried over from "),
+        "missing carry-over file must not emit a carried header"
     );
 }
 

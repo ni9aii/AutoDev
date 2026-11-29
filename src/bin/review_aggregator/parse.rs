@@ -1,6 +1,7 @@
 //! Parsing of review report markdown files into structured findings.
 
 use anyhow::Result;
+use auto_dev_pipeline::log;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::fs;
@@ -61,7 +62,9 @@ fn clean_body(body: &str) -> String {
         .to_string()
 }
 
-/// Self-correction markers that indicate a finding should be skipped
+/// Self-correction markers. A finding is skipped only when a WHOLE LINE is
+/// led by one of these phrases — a substring anywhere in a body used to
+/// delete genuine findings (e.g. "authentication is not present ...").
 const SKIP_MARKERS: &[&str] = &[
     "removing this entry",
     "downgrading",
@@ -73,6 +76,20 @@ const SKIP_MARKERS: &[&str] = &[
     "no issue here",
     "re-checking",
 ];
+
+/// True only when a reviewer explicitly self-corrects on a whole line,
+/// e.g. "False alarm — verified by reading the code".
+fn is_self_correction(body: &str) -> bool {
+    body.lines().any(|line| {
+        let trimmed = line.trim().to_lowercase();
+        SKIP_MARKERS.iter().any(|marker| {
+            trimmed == *marker
+                || trimmed.starts_with(&format!("{marker}:"))
+                || trimmed.starts_with(&format!("{marker} "))
+                || trimmed.starts_with(&format!("{marker} —"))
+        })
+    })
+}
 
 pub(crate) fn parse_review_file(filepath: &Path) -> Result<Vec<Finding>> {
     let content = fs::read_to_string(filepath)?;
@@ -151,9 +168,13 @@ pub(crate) fn parse_review_file(filepath: &Path) -> Result<Vec<Finding>> {
     }
 
     for (severity, title, body) in matches {
-        // Skip self-corrected / false-alarm findings
-        let body_lower = body.to_lowercase();
-        if SKIP_MARKERS.iter().any(|m| body_lower.contains(m)) {
+        // Skip only explicit whole-line self-corrections, and make every
+        // skip visible — silent drops waste the reviewer's whole run.
+        if is_self_correction(&body) {
+            log::warn(&format!(
+                "Skipping self-corrected finding in {}: {title}",
+                filepath.display()
+            ));
             continue;
         }
 
@@ -185,6 +206,35 @@ pub(crate) fn parse_review_file(filepath: &Path) -> Result<Vec<Finding>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_skip_marker_matches_only_whole_line_self_correction() {
+        let dir = std::env::temp_dir().join(format!("autodev-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("security-review.md");
+        std::fs::write(
+            &p,
+            "### [CRITICAL] Missing authentication on admin endpoint\n\
+             File: `src/admin.rs`\n\
+             Description: authentication is not present for this route, so anyone can reach it.\n\n\
+             ### [IMPORTANT] Genuine but self-corrected\n\
+             File: `src/auth.rs`\n\
+             Description: looked suspicious at first glance.\n\
+             False alarm — verified against the router configuration.\n",
+        )
+        .unwrap();
+
+        let findings = parse_review_file(&p).unwrap();
+        assert_eq!(
+            findings.len(),
+            1,
+            "substring skip must not delete real findings"
+        );
+        assert_eq!(
+            findings[0].title,
+            "Missing authentication on admin endpoint"
+        );
+    }
 
     #[test]
     fn test_parse_review_ignores_headers_inside_code_blocks() {
@@ -281,7 +331,7 @@ Some detail.\n",
         let p = dir.join("code-review.md");
         std::fs::write(
             &p,
-            "### [CRITICAL] Off by one\nOn re-checking this is a false alarm, not a bug.\n",
+            "### [CRITICAL] Off by one\nRe-checking: false alarm after inspecting the loop bounds.\n",
         )
         .unwrap();
         let f = parse_review_file(&p).unwrap();
