@@ -15,6 +15,12 @@ struct PipelineSummary<'a> {
     mode: &'a str,
     timestamp: &'a str,
     output_dir: String,
+    /// Additive, optional field: `"pending"` when `full` stopped after the
+    /// execute instructions without verifying. Omitted for every other phase,
+    /// so existing consumers keep the exact same JSON shape (and `status`
+    /// remains backward compatible).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'a str>,
 }
 
 /// Dispatch a built pipeline to its phase sequence.
@@ -46,7 +52,19 @@ pub(crate) fn run(pipeline: &Pipeline) -> anyhow::Result<()> {
             let review_dir = pipeline.run_review_phase()?;
             let plan_path = pipeline.run_aggregate_phase(&review_dir)?;
             pipeline.run_execute_phase(&plan_path)?;
-            pipeline.run_verify_phase()?;
+            // Full is resume-oriented. Verifying here would run against the
+            // UNMODIFIED tree and report a false readiness signal, so stop
+            // after printing the execute instructions. The operator applies
+            // the fixes, then resumes with the verify phase.
+            log::warn(&format!(
+                "Verification pending: full stops after execute instructions. Apply the fixes, \
+                 then resume with: AUTO_DEV_TIMESTAMP={} run-pipeline {} verify --project {} \
+                 --dev-notes-root {}",
+                pipeline.timestamp,
+                pipeline.project_path.display(),
+                pipeline.project_name.as_deref().unwrap_or("unknown"),
+                pipeline.dev_notes_root.display()
+            ));
         }
         Phase::Release => {
             let version = pipeline.version.as_ref().context(
@@ -57,6 +75,8 @@ pub(crate) fn run(pipeline: &Pipeline) -> anyhow::Result<()> {
         }
     }
 
+    let verification = matches!(pipeline.phase, Phase::Full).then_some("pending");
+
     if pipeline.json {
         let summary = PipelineSummary {
             status: "success",
@@ -66,11 +86,15 @@ pub(crate) fn run(pipeline: &Pipeline) -> anyhow::Result<()> {
             mode: "hermes",
             timestamp: &pipeline.timestamp,
             output_dir: pipeline.output_dir.display().to_string(),
+            verification,
         };
         println!(
             "{}",
             serde_json::to_string_pretty(&summary).context("serialize JSON summary")?
         );
+    } else if verification.is_some() {
+        log::success("Pipeline paused before verify — apply the fixes, then resume with `verify`");
+        log::log(&format!("Reports: {}", pipeline.output_dir.display()));
     } else {
         log::success("Pipeline complete!");
         log::log(&format!("Reports: {}", pipeline.output_dir.display()));

@@ -67,12 +67,26 @@ After install, load the skill in your agent and run a phase, e.g.
 ```bash
 run-pipeline /path/to/project review --project myproject    # 4 reviewers → reports
 run-pipeline /path/to/project plan --project myproject      # aggregate → fix plan
-run-pipeline /path/to/project full --project myproject      # all phases incl. verify
+run-pipeline /path/to/project full --project myproject      # review → plan → execute, then pause
 ```
 
 Each run leaves a timestamped trail under `$DEV_NOTES_ROOT/<project>/`
-(reviews, plans as `.md` + machine-readable `.json`, CI reports). Your agent
-executes the plan; the pipeline verifies locally and on CI.
+(reviews, plans as `.md` + machine-readable `.json`, CI reports).
+
+`full` is resume-oriented: it prints review instructions, aggregates the
+pre-existing review reports, prints the execute instructions, and then **stops
+before verify**. Verifying the unmodified tree would be a false readiness
+signal. Apply the fixes, then resume with the same pinned timestamp:
+
+```bash
+AUTO_DEV_TIMESTAMP=<run-ts> run-pipeline /path/to/project verify --project myproject
+```
+
+`plan` is resume-only in the same sense: it requires review reports to already
+exist. If they are missing it fails with the exact command to run after the
+reviewers finish. Explicit `--input-dir`/`--output` always win over `--dev-notes`
+auto-resolution, so the plan path reported by `run-pipeline` is the path that
+was actually written.
 
 ## Documentation
 

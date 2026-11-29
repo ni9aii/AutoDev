@@ -34,6 +34,7 @@ run-pipeline /path/to/project review --json 2>/dev/null
 | `mode` | string | Always `"hermes"` (agent-orchestrated; kept for backward compatibility). |
 | `timestamp` | string | `YYYYMMDD_HHMMSS` of this run; also used in artifact paths. |
 | `output_dir` | string | Directory where this run's artifacts are written. |
+| `verification` | string, optional | `"pending"` only for `phase: "full"`, which stops after execute instructions and does not verify. Omitted for every other phase. |
 
 ## Notes for integrators
 
@@ -43,3 +44,7 @@ run-pipeline /path/to/project review --json 2>/dev/null
  no JSON is emitted. Check the exit code before parsing stdout.
 - The `output_dir` is where the run wrote (or would write) its reviews/plans;
  use it to locate generated artifacts after a successful run.
+- `status: "success"` on `full` means review → aggregate → execute finished,
+ **not** that verification passed. Check for the additive
+ `verification: "pending"` marker, then resume with `verify` after applying
+ the fixes.

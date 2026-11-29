@@ -10,11 +10,12 @@ use crate::pipeline::build::Pipeline;
 /// Available pipeline phases
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Phase {
-    /// Run full pipeline: review → aggregate → execute → verify
+    /// Run review → aggregate → execute, then stop before verify (resume
+    /// with `verify` after applying the fixes)
     Full,
     /// Run review phase only
     Review,
-    /// Run review + aggregate phases
+    /// Run review + aggregate phases (requires pre-existing review reports)
     Plan,
     /// Run execute phase only against an existing review timestamp directory
     /// (resume/re-run execution after an interrupted run; pin the run with
